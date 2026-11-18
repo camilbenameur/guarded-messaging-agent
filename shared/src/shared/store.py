@@ -147,6 +147,10 @@ class Store:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
+        #: Serializes the gate's rate-limit check + send + audit for auto
+        #: sends within this process (see `SendGate.request_send`). Separate
+        #: from `_lock`, which only guards one statement at a time.
+        self.send_lock = threading.RLock()
         self.init()
 
     # -- connection / migrations ------------------------------------------------
@@ -587,6 +591,31 @@ class Store:
             rows = cur.execute(sql, params).fetchall()
         return [dict(r) for r in rows]
 
+    def claim_queued_send(self, queue_id: int) -> bool:
+        """Atomically move one row `pending` -> `sending`. Exactly one caller
+        can win the claim, even across processes (it is a single conditional
+        UPDATE); only the winner may call the bridge. Returns False if the
+        row is unknown or no longer pending.
+        """
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE send_queue SET status = 'sending' WHERE id = ? AND status = 'pending'",
+                (queue_id,),
+            )
+            return cur.rowcount > 0
+
+    def release_queued_send(self, queue_id: int) -> bool:
+        """Undo a claim after the bridge raised: `sending` -> `pending`, so a
+        human can retry. A row that crashed mid-send is left in `sending` and
+        is never retried automatically (it may have been delivered).
+        """
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE send_queue SET status = 'pending' WHERE id = ? AND status = 'sending'",
+                (queue_id,),
+            )
+            return cur.rowcount > 0
+
     def resolve_queued_send(
         self,
         queue_id: int,
@@ -594,11 +623,13 @@ class Store:
         approved_by: str | None = None,
         sent_message_id: str | None = None,
         ts: int | None = None,
+        from_status: str = "pending",
     ) -> bool:
-        """Transition one *pending* queue row to `status` ('approved' |
-        'rejected'). The `AND status = 'pending'` guard makes the transition
-        atomic — a row can only ever be resolved once; returns False if it
-        was already resolved (or the id is unknown).
+        """Transition one queue row from `from_status` (default `'pending'`;
+        a released send is finalized from `'sending'`) to `status`
+        ('approved' | 'rejected'). The `AND status = ?` guard makes the
+        transition atomic: a row is resolved at most once; returns False if
+        it was in another state (or the id is unknown).
         """
         row_ts = int(time.time()) if ts is None else ts
         with self._cursor() as cur:
@@ -606,9 +637,9 @@ class Store:
                 """
                 UPDATE send_queue
                 SET status = ?, approved_by = ?, sent_message_id = ?, resolved_ts = ?
-                WHERE id = ? AND status = 'pending'
+                WHERE id = ? AND status = ?
                 """,
-                (status, approved_by, sent_message_id, row_ts, queue_id),
+                (status, approved_by, sent_message_id, row_ts, queue_id, from_status),
             )
             return cur.rowcount > 0
 

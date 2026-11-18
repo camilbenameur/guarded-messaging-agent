@@ -18,6 +18,12 @@ Outcomes of `SendGate.request_send`:
   global circuit breaker — refuses ALL sends, auto and pre-approved alike)
   or a malformed policy (fail closed).
 
+Concurrency: `approve` claims a queue row with a compare-and-set
+(`pending` -> `sending`) before calling the bridge, so two approvers can never
+both send it; a bridge error releases the claim. `request_send` holds
+`Store.send_lock` from the rate-limit count to the audit row, so concurrent
+auto sends in one process cannot overshoot `max_auto_per_hour`.
+
 This module is the only place in the codebase allowed to call
 `Bridge.send_text`. Every decision — sent, queued, denied,
 rejected — writes an audit row; nothing happens silently.
@@ -49,6 +55,7 @@ logger = logging.getLogger(__name__)
 KILL_SWITCH_ENV = "SEND_KILL_SWITCH"
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 
+QUEUE_STATUS_SENDING = "sending"  # claimed by one approver, bridge call in flight
 QUEUE_STATUS_APPROVED = "approved"
 QUEUE_STATUS_REJECTED = "rejected"
 
@@ -103,6 +110,18 @@ class SendGate:
         """Gate one send request. See the module docstring for the flow;
         every branch writes exactly one audit row.
         """
+        # The rate-limit count, the send and its audit row must be one unit:
+        # otherwise concurrent requests all read the same count and all send.
+        with self._store.send_lock:
+            return self._request_send_locked(chat_id, text, intent, confidence)
+
+    def _request_send_locked(
+        self,
+        chat_id: str,
+        text: str,
+        intent: str | None,
+        confidence: float | None,
+    ) -> GateResult:
         now = int(self._clock())
 
         if kill_switch_on():
@@ -176,9 +195,18 @@ class SendGate:
                 queue_id=queue_id,
             )
 
+        # Compare-and-set claim: only one approver can move the row out of
+        # `pending`, so only one of them ever reaches the bridge.
+        if not self._store.claim_queued_send(queue_id):
+            return GateResult(
+                status="denied",
+                reason=f"queued send {queue_id} already resolved or being sent",
+                queue_id=queue_id,
+            )
         try:
             message_id = self._bridge.send_text(row["chat_id"], row["text"])
-        except Exception as exc:  # the row stays pending; retry later
+        except Exception as exc:  # the row goes back to pending; retry later
+            self._store.release_queued_send(queue_id)
             logger.warning("gate.bridge_error", extra={"queue_id": queue_id, "error": str(exc)})
             return GateResult(
                 status="denied",
@@ -191,6 +219,7 @@ class SendGate:
             approved_by=approved_by,
             sent_message_id=message_id,
             ts=now,
+            from_status=QUEUE_STATUS_SENDING,
         )
         self._store.append_audit(
             "send",

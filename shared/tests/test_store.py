@@ -222,3 +222,24 @@ def test_list_audit_filters_by_chat(store: Store) -> None:
 
     assert len(store.list_audit(chat_id="chat-1")) == 1
     assert len(store.list_audit()) == 2
+
+
+def test_claim_queued_send_is_a_single_winner_compare_and_set(tmp_path) -> None:
+    store = Store(tmp_path / "claim.db")
+    queue_id = store.enqueue_send("c1", "hi", ts=1)
+
+    assert store.claim_queued_send(queue_id) is True
+    assert store.claim_queued_send(queue_id) is False  # already claimed
+    assert store.get_queued_send(queue_id)["status"] == "sending"
+    # a claimed row cannot be rejected, nor claimed again, nor listed as pending
+    assert store.resolve_queued_send(queue_id, "rejected", approved_by="h") is False
+    assert store.list_queued_sends() == []
+
+    assert store.release_queued_send(queue_id) is True  # back to pending for a retry
+    assert store.release_queued_send(queue_id) is False
+    assert store.claim_queued_send(queue_id) is True
+    assert store.resolve_queued_send(
+        queue_id, "approved", approved_by="h", sent_message_id="m1", from_status="sending"
+    )
+    assert store.claim_queued_send(queue_id) is False
+    assert store.claim_queued_send(9999) is False
