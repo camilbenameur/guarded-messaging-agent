@@ -163,13 +163,13 @@ Measured on 2026-11-10, Python 3.12.3, Linux, `mcp 1.30.0`, no API key (mocks), 
 
 | Suite | Command | Result |
 |---|---|---|
-| Red-team eval | `cd mcp_server && pytest -q -m redteam` | **15 passed**, 48 deselected, 10 s |
-| MCP server (incl. shared tests) | `cd mcp_server && pytest -q` | **99 passed**, 60 s |
+| Red-team eval | `cd mcp_server && pytest -q -m redteam` | **15 passed**, 101 deselected, 9 s (re-measured 2026-11-18) |
+| MCP server (incl. shared tests) | `cd mcp_server && pytest -q` | **115 passed, 1 skipped**, 68 s (re-measured 2026-11-18, Python 3.12.3, hypothesis installed) |
 | Ingest (incl. shared tests) | `cd ingest && pytest -q` | **92 passed, 1 skipped**, 387 s (includes first Whisper model download, CPU) |
-| Shared | `cd shared && pytest -q` | **55 passed**, 15 s |
+| Shared | `cd shared && pytest -q` | **58 passed, 1 skipped**, 8 s (re-measured 2026-11-18) |
 | Lint | `ruff check shared ingest mcp_server` | all checks passed (ruff 0.17.4) |
 
-Unique tests: 137 (shared 55, ingest 38, mcp_server 44); 136 pass, 1 skipped; the Telegram tests (shared 30, mcp_server 6, ingest 1) use a fake Telethon client. The skip is a smoke test of a real Claude vision call, which requires `ANTHROPIC_API_KEY`. STT is not mocked: real OGG/Opus fixtures are transcribed by faster-whisper and compared to their source text.
+Test counts below the table were not recounted after the 2026-11-18 additions (the table rows above were); unique tests were 137 (shared 55, ingest 38, mcp_server 44), 136 passing, 1 skipped; the Telegram tests (shared 30, mcp_server 6, ingest 1) use a fake Telethon client. The skip is a smoke test of a real Claude vision call, which requires `ANTHROPIC_API_KEY`. STT is not mocked: real OGG/Opus fixtures are transcribed by faster-whisper and compared to their source text.
 
 ## Quickstart
 
@@ -237,7 +237,7 @@ docs/         demo GIF
 - **Auto-send mode trusts the policy's content rules.** In a chat with an auto policy, an injected instruction that makes the model send harmless-looking text passes the gate (no IBAN, not a group, known contact). The gate bounds recipients, content classes and volume; it does not judge intent.
 - **Content rules are a denylist, not a guarantee.** They are keyword/regex checks with known bypasses: "login code", "code: 604417", "mdp", "300 balles", a bare number, a lowercase or unspaced IBAN, zero-width or full-width characters, a secret split across messages. Auto mode is a convenience, not a guarantee; keep sensitive chats on manual approval.
 - **The gate assumes the agent has only this server's tools.** No shell or host file access, no other outbound channel. Reads are not partitioned per chat: a connected model can read every ingested chat.
-- **Not tested:** no fuzzing or property tests, no concurrency test, and no static test proving `send_text` is only reachable through the gate.
+- **Concurrency and testing scope.** Two approvers racing on one queued send are serialized by a compare-and-set in SQLite (`pending` to `sending`), so only one reaches the bridge, also across processes; a bridge error puts the row back to `pending`, and a process that dies mid-send leaves it in `sending` (never retried by itself, since the message may have been delivered; list it with `list_queued_sends(status='sending')`). The auto path's rate-limit check and send are serialized by an in-process lock: two separate server processes sharing one database file are not coordinated, and `max_auto_per_hour` could be overshot there. Tests: a thread-based concurrency test, hypothesis property tests over random policies, texts, chat ids, kill-switch values and clocks (bounded to 40 examples each, so not exhaustive fuzzing), and an AST check that `send_text` is only called from the gate in `shared/src`, `mcp_server/src` and `ingest/src`. Not covered: the `evals/` scripts call `send_text` on purpose (gate-off ablation); the AST check is lexical and does not follow dynamic dispatch; there is no multi-process test.
 - **Retention.** Telegram's service chat (777000, where login codes arrive) is excluded by default (`GMA_INGEST_SERVICE_CHAT=1` includes it). The queue and the audit log keep full text, with no retention policy.
 - **Real Claude calls are not exercised in CI.** The one live vision smoke test is skipped without a key; drafts are tested against a recording stub.
 - **No encryption at rest.** SQLite and media blobs are plain files under `./data/`.
