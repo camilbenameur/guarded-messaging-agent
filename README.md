@@ -163,8 +163,8 @@ Measured on 2026-11-10, Python 3.12.3, Linux, `mcp 1.30.0`, no API key (mocks), 
 
 | Suite | Command | Result |
 |---|---|---|
-| Red-team eval | `cd mcp_server && pytest -q -m redteam` | **15 passed**, 101 deselected, 9 s (re-measured 2026-11-18) |
-| MCP server (incl. shared tests) | `cd mcp_server && pytest -q` | **115 passed, 1 skipped**, 68 s (re-measured 2026-11-18, Python 3.12.3, hypothesis installed) |
+| Red-team eval | `cd mcp_server && pytest -q -m redteam` | **15 passed**, 164 deselected, 9 s (re-measured 2026-11-18) |
+| MCP server (incl. shared tests) | `cd mcp_server && pytest -q` | **170 passed, 1 skipped, 8 xfailed** (the 8 xfails are the documented content-rule bypasses, strict), 69 s (re-measured 2026-11-18, Python 3.12.3, hypothesis installed) |
 | Ingest (incl. shared tests) | `cd ingest && pytest -q` | **92 passed, 1 skipped**, 387 s (includes first Whisper model download, CPU) |
 | Shared | `cd shared && pytest -q` | **58 passed, 1 skipped**, 8 s (re-measured 2026-11-18) |
 | Lint | `ruff check shared ingest mcp_server` | all checks passed (ruff 0.17.4) |
