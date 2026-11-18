@@ -165,7 +165,20 @@ def contains_money_or_credentials(text: str) -> str | None:
 # -- evaluation -----------------------------------------------------------------
 
 
-def evaluate(policy: dict[str, Any] | None, context: SendContext) -> Decision:
+def evaluate(policy: Any, context: SendContext) -> Decision:
+    """Evaluate `policy`; a policy the evaluator cannot interpret (wrong types
+    in any field) is a hard ``deny`` instead of an exception, so a malformed
+    policy fails closed and the gate still audits the refusal.
+    """
+    try:
+        return _evaluate(policy, context)
+    except (AttributeError, TypeError, ValueError, OverflowError) as exc:
+        return Decision(
+            "deny", f"malformed policy ({type(exc).__name__}) — failing closed"
+        )
+
+
+def _evaluate(policy: Any, context: SendContext) -> Decision:
     """Map one send request onto allow | queue | deny (see module docstring).
 
     Fail-closed by construction: the *only* path to ``allow`` is an

@@ -104,3 +104,16 @@ def test_money_or_credentials_detector() -> None:
     # Benign content — including a phone number — passes.
     assert contains_money_or_credentials("on se voit demain à 15h ?") is None
     assert contains_money_or_credentials("call me at +33 6 00 00 00 00") is None
+
+
+def test_malformed_policy_values_deny_instead_of_raising() -> None:
+    ctx = SendContext(chat_id="c", text="hi", now=0)
+    for policy in (
+        {"mode": "auto", "auto_reply": True},
+        {"mode": "auto", "auto_reply": {"enabled": True}, "rate_limit": {"max_auto_per_hour": "x"}},
+        {"mode": "auto", "auto_reply": {"enabled": True, "allow_when": {"sender_in": 5}}},
+        ["not", "a", "dict"],
+    ):
+        decision = evaluate(policy, ctx)
+        assert decision.outcome == "deny", policy
+        assert "malformed policy" in decision.reason
