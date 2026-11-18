@@ -19,7 +19,7 @@
 ## Gate assumptions
 
 - The agent has only this server's tools: no shell, no host file access, no other outbound channel. Reads are not partitioned per chat.
-- Content rules are a keyword/regex denylist with known bypasses (see Limits in the README); auto mode is a convenience, not a guarantee.
+- Content rules are a keyword/regex denylist, not a guarantee; auto mode is a convenience. Messages are normalised before matching (Unicode NFKC, accent folding, zero-width/format characters removed, case-folded), which closes the lowercase/unspaced IBAN, zero-width and full-width tricks, digit runs split by spaces, dashes or dots, "code: 604417", "mdp" and similar. Still open, pinned as strict xfails in `mcp_server/tests/test_policy_bypass.py`: a secret split across messages, a bare number, spelled-out amounts, homoglyphs from other scripts, spaced-out or leet-spelled keywords, indirect references. Details in the README Limits.
 
 ## Reporting a vulnerability
 
