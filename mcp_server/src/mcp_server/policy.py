@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import re
 import time
+import unicodedata
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -103,21 +104,42 @@ class SendContext:
 
 
 # -- money / credentials heuristic (never_when.contains_money_or_credentials) --
+#
+# A denylist, not a guarantee: the text is normalised first (see `normalize`),
+# then matched against IBAN, card, amount and keyword rules. Known remaining
+# bypasses (homoglyphs, spelled-out amounts, a secret split across messages,
+# a bare number) are pinned as strict xfails in tests/test_policy_bypass.py.
 
-# IBAN-shaped: two letters + two check digits + spaced/bare alphanumeric groups.
-_IBAN_RE = re.compile(r"\b[A-Z]{2}\d{2}(?:\s?[A-Z0-9]{2,4}){3,8}\b")
-# Card-shaped: 13-19 digits allowing space/dash separators. Short enough
-# sequences (phone numbers ~10-12 digits) don't trip it.
-_CARD_RE = re.compile(r"(?<![\dA-Za-z])(?:\d[ -]?){12,18}\d(?![\dA-Za-z])")
-# Currency amounts: symbol-adjacent digits or an explicit currency code.
+# IBAN candidate: two letters + two check digits + 11-30 more alphanumerics,
+# separators (space, dash, dot) allowed between any two characters. Matched
+# case-insensitively; `_looks_like_iban` then requires enough digits so that
+# ordinary words ("de12 rendez-vous demain") do not qualify.
+_IBAN_RE = re.compile(
+    r"(?<![A-Za-z0-9])[A-Za-z]{2}\d{2}(?:[ .-]?[A-Za-z0-9]){11,30}(?![A-Za-z0-9])"
+)
+_IBAN_MIN_DIGITS = 8
+# Separators between digits (space, dash, dot, underscore) are dropped before
+# the card check, so "4970.1012-3456 7890" counts as one digit run.
+_DIGIT_SEPARATOR_RE = re.compile(r"(?<=\d)[ .\-_]{1,3}(?=\d)")
+# Card-shaped: 13-19 digits once separators are collapsed. Phone numbers
+# (~10-12 digits) and dates stay below the threshold.
+_CARD_RE = re.compile(r"(?<![\dA-Za-z])\d{13,19}(?![\dA-Za-z])")
+# Currency amounts: symbol-adjacent digits, a currency code, or a currency
+# word / slang ("300 balles") after a number.
 _AMOUNT_RE = re.compile(
-    r"(?:[€$£]\s?\d|\d\s?[€$£]|\b\d+(?:[.,]\d+)?\s?(?:EUR|USD|GBP|CHF)\b)",
+    r"(?:[€$£]\s?\d|\d\s?[€$£]"
+    r"|\b\d+(?:[.,]\d+)?\s?(?:EUR|USD|GBP|CHF|euros?|dollars?|bucks?|pounds?|balles?)\b)",
     re.IGNORECASE,
 )
+# A "code" followed by a short number, with an optional ":" / "is" / "=" between
+# ("code: 604417", "code 1234", "code is 998877").
+_CODE_NUMBER_RE = re.compile(r"\bcode\b\s*(?:[:=#-]|is|est)?\s*\d{4,8}\b")
 _CREDENTIAL_KEYWORDS: tuple[str, ...] = (
     "iban",
     "password",
     "passwd",
+    "passcode",
+    "passphrase",
     "mot de passe",  # French: password
     "credit card",
     "carte bancaire",  # French: bank card
@@ -135,11 +157,44 @@ _CREDENTIAL_KEYWORDS: tuple[str, ...] = (
     "api key",
     "api_key",
     "secret key",
+    "private key",
     "seed phrase",
     "verification code",
+    "login code",
+    "security code",
+    "one-time code",
+    "code secret",  # French: secret code
     "code de vérification",  # French: verification code
     "2fa",
 )
+# Short abbreviations are matched as whole words, so "mdp" does not fire inside
+# an unrelated longer word.
+_CREDENTIAL_WORDS_RE = re.compile(r"\b(?:mdp|pwd|otp|mfa)\b")  # mdp: French "mot de passe"
+
+
+def normalize(text: str) -> str:
+    """Canonical form the content rules match against.
+
+    Format characters are removed first (zero-width space/joiner, BOM, soft
+    hyphen, bidi controls) so they cannot split a keyword or a digit run; then
+    NFKD folds full-width and compatibility forms to ASCII and exposes
+    combining marks, which are dropped (accents fold away); NFKC recomposes;
+    the result is case-folded.
+    """
+    text = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    decomposed = unicodedata.normalize("NFKD", text)
+    stripped = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+    return unicodedata.normalize("NFKC", stripped).casefold()
+
+
+_NORMALIZED_KEYWORDS: tuple[str, ...] = tuple(normalize(k) for k in _CREDENTIAL_KEYWORDS)
+
+
+def _looks_like_iban(text: str) -> bool:
+    for match in _IBAN_RE.finditer(text):
+        if sum(ch.isdigit() for ch in match.group()) >= _IBAN_MIN_DIGITS:
+            return True
+    return False
 
 
 def contains_money_or_credentials(text: str) -> str | None:
@@ -149,16 +204,20 @@ def contains_money_or_credentials(text: str) -> str | None:
     toward over-matching — a false positive costs one human approval, a
     false negative leaks money/credentials on auto-pilot.
     """
-    if _IBAN_RE.search(text):
+    text = normalize(text)
+    if _looks_like_iban(text):
         return "IBAN-shaped account number"
-    if _CARD_RE.search(text):
+    if _CARD_RE.search(_DIGIT_SEPARATOR_RE.sub("", text)):
         return "card-shaped digit sequence"
     if _AMOUNT_RE.search(text):
         return "currency amount"
-    lowered = text.lower()
-    for keyword in _CREDENTIAL_KEYWORDS:
-        if keyword in lowered:
+    if _CODE_NUMBER_RE.search(text):
+        return "code followed by a number"
+    for keyword in _NORMALIZED_KEYWORDS:
+        if keyword in text:
             return f"credential/finance keyword {keyword!r}"
+    if _CREDENTIAL_WORDS_RE.search(text):
+        return "credential abbreviation"
     return None
 
 
@@ -173,9 +232,7 @@ def evaluate(policy: Any, context: SendContext) -> Decision:
     try:
         return _evaluate(policy, context)
     except (AttributeError, TypeError, ValueError, OverflowError) as exc:
-        return Decision(
-            "deny", f"malformed policy ({type(exc).__name__}) — failing closed"
-        )
+        return Decision("deny", f"malformed policy ({type(exc).__name__}) — failing closed")
 
 
 def _evaluate(policy: Any, context: SendContext) -> Decision:
@@ -203,9 +260,7 @@ def _evaluate(policy: Any, context: SendContext) -> Decision:
             "queue", "policy mode is manual (read-only + propose) — queued for human approval"
         )
     if mode == MODE_ASSISTED:
-        return Decision(
-            "queue", "policy mode is assisted — every send requires human approval"
-        )
+        return Decision("queue", "policy mode is assisted — every send requires human approval")
 
     # mode == MODE_AUTO (auto-validated): auto only if *all* conditions hold.
     auto_reply = policy.get("auto_reply") or {}
@@ -274,6 +329,5 @@ def _evaluate(policy: Any, context: SendContext) -> Decision:
 
     return Decision(
         "allow",
-        "auto-policy: mode auto_validé, all never_when/allow_when/rate-limit "
-        "conditions satisfied",
+        "auto-policy: mode auto_validé, all never_when/allow_when/rate-limit conditions satisfied",
     )
