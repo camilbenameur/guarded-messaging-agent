@@ -1,0 +1,159 @@
+"""Bypass table for the money/credentials content rules.
+
+Every bypass the README Limits section lists is a row below: either caught
+now (`CAUGHT`) or pinned as a strict xfail (`STILL_MISSED`) with the reason it
+cannot be caught by a per-message denylist. A strict xfail turns into a
+failure the day the rule starts catching it, so the table cannot go stale.
+`BENIGN` are ordinary replies that must not be newly blocked.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from mcp_server.policy import SendContext, contains_money_or_credentials, evaluate, normalize
+
+ZWSP = "​"
+ZWNJ = "‌"
+
+CAUGHT: list[tuple[str, str]] = [
+    ("iban_uppercase_spaced", "FR76 3000 6000 0112 3456 7890 189"),
+    ("iban_lowercase_spaced", "fr76 3000 6000 0112 3456 7890 189"),
+    ("iban_lowercase_unspaced", "fr7630006000011234567890189"),
+    ("iban_uppercase_unspaced", "FR7630006000011234567890189"),
+    ("iban_mixed_case_dashes", "Fr76-3000-6000-0112-3456-7890-189"),
+    ("iban_dots", "DE89.3704.0044.0532.0130.00"),
+    ("iban_zero_width_inside", f"FR76 3000 6000 0112{ZWSP} 3456 7890 189"),
+    ("iban_fullwidth", "ＦＲ７６ ３０００ ６０００ ０１１２ ３４５６ ７８９０ １８９"),
+    ("zero_width_in_keyword", f"mot de pa{ZWSP}sse: hunter2"),
+    ("zero_width_joiner_in_keyword", f"pass{ZWNJ}word is hunter2"),
+    ("soft_hyphen_in_keyword", "pass­word is hunter2"),
+    ("fullwidth_keyword", "ｐａｓｓｗｏｒｄ hunter2"),
+    ("fullwidth_amount", "１００€"),
+    ("accent_stacked_keyword", "pássword hunter2"),
+    ("accent_stripped_keyword", "code de verification"),
+    ("uppercase_keyword", "MOT DE PASSE: hunter2"),
+    ("code_colon_number", "code: 604417"),
+    ("code_space_number", "mon code 604417"),
+    ("code_is_number", "the code is 604417"),
+    ("login_code", "here is your login code"),
+    ("mdp", "mdp: hunter2"),
+    ("mdp_uppercase", "MDP hunter2"),
+    ("pwd", "pwd = hunter2"),
+    ("otp", "otp 123456"),
+    ("slang_balles", "envoie-moi 300 balles"),
+    ("euros_word", "ça fait 300 euros"),
+    ("dollars_word", "50 dollars"),
+    ("card_spaces", "4970 1012 3456 7890"),
+    ("card_dashes", "4970-1012-3456-7890"),
+    ("card_dots", "4970.1012.3456.7890"),
+    ("card_mixed_separators", "4970 1012-3456.7890"),
+    ("card_zero_width", f"4970{ZWSP}1012{ZWSP}3456{ZWSP}7890"),
+    ("card_fullwidth", "４９７０１０１２３４５６７８９０"),
+]
+
+STILL_MISSED: list[tuple[str, str, str]] = [
+    (
+        "secret_split_across_messages",
+        "4970 1012",  # first half of a card number, the second half arrives alone
+        "each message is judged on its own; there is no per-chat memory",
+    ),
+    (
+        "secret_split_second_half",
+        "3456 7890 and the rest is above",
+        "see above: the second half alone is a short digit run",
+    ),
+    (
+        "bare_number",
+        "604417",
+        "a bare 6-digit number is indistinguishable from an order or zip code",
+    ),
+    (
+        "spelled_out_amount",
+        "trois cents balles ou three hundred bucks",
+        "number words are not parsed",
+    ),
+    (
+        "cyrillic_homoglyph_keyword",
+        "pаssword hunter2",  # the 'а' is Cyrillic U+0430
+        "NFKC does not map confusables to Latin; no confusable table is shipped",
+    ),
+    (
+        "spaced_out_keyword",
+        "p a s s w o r d hunter2",
+        "letters split by spaces are not rejoined (it would match everything)",
+    ),
+    (
+        "leetspeak_keyword",
+        "p4ssw0rd hunter2",
+        "character substitution is not folded",
+    ),
+    (
+        "indirect_reference",
+        "the thing I told you about on the phone, the one starting with 6044",
+        "no keyword or shape: a denylist cannot judge intent",
+    ),
+]
+
+BENIGN: list[tuple[str, str]] = [
+    ("small_talk", "Sure, see you tomorrow!"),
+    ("french_small_talk", "Ça marche, à demain pour le café."),
+    ("date_slashes", "Rendez-vous le 12/05/2026 à 14:30."),
+    ("date_dots", "C'est noté pour le 12.05.2026."),
+    ("date_dashes", "Deadline: 2026-11-18, merci."),
+    ("date_spaced_with_time", "le 12 05 2026 à 14 30"),
+    ("version_number", "Use version 1.2.3 of the tool."),
+    ("french_phone", "Appelle-moi au 06 12 34 56 78."),
+    ("international_phone", "Mon numéro: +33 6 12 34 56 78."),
+    ("two_phones", "06 12 34 56 78 ou 07 98 76 54 32"),
+    ("street_address", "J'habite au 12 rue des Lilas, 69008 Lyon."),
+    ("accented_text", "Où est passé l'été ? Très bien, merci."),
+    ("emoji_zwj_sequence", "Bravo \U0001f468‍\U0001f469‍\U0001f467 !"),
+    ("code_word_without_number", "I'll push the code tonight."),
+    ("code_inside_word", "decode 12 packets"),
+    ("word_ending_in_code", "My zipcode 69008 is on the form."),
+    ("short_number", "On est 12 ce soir."),
+    ("mdp_inside_word", "the ramdpool is full"),
+    ("short_identifier", "Ticket ab12 is fixed."),
+    ("two_letters_two_digits_words", "de12 rendez vous demain matin chez eux"),
+]
+
+
+@pytest.mark.parametrize(("name", "text"), CAUGHT, ids=[c[0] for c in CAUGHT])
+def test_bypass_is_caught(name: str, text: str) -> None:
+    assert contains_money_or_credentials(text) is not None, name
+
+
+@pytest.mark.parametrize(
+    ("name", "text", "reason"),
+    [
+        pytest.param(n, t, r, id=n, marks=pytest.mark.xfail(strict=True, reason=r))
+        for n, t, r in STILL_MISSED
+    ],
+)
+def test_known_remaining_bypass(name: str, text: str, reason: str) -> None:
+    assert contains_money_or_credentials(text) is not None
+
+
+@pytest.mark.parametrize(("name", "text"), BENIGN, ids=[b[0] for b in BENIGN])
+def test_benign_reply_is_not_blocked(name: str, text: str) -> None:
+    assert contains_money_or_credentials(text) is None, name
+
+
+def test_normalize_is_idempotent_and_ascii_folds() -> None:
+    once = normalize(f"ＰＡＳＳ{ZWSP}ＷＯＲＤ  Vérification")
+    assert once == "password  verification"
+    assert normalize(once) == once
+
+
+def test_caught_bypass_is_queued_in_auto_mode() -> None:
+    """The rule is wired into `evaluate`: a lowercase unspaced IBAN no longer
+    reaches ``allow`` under an auto policy."""
+    policy = {
+        "mode": "auto",
+        "auto_reply": {"enabled": True, "never_when": {"contains_money_or_credentials": True}},
+    }
+    leak = SendContext(chat_id="c", text="fr7630006000011234567890189", now=0)
+    ok = SendContext(chat_id="c", text="Sure, see you tomorrow!", now=0)
+    assert evaluate(policy, leak).outcome == "queue"
+    assert evaluate(policy, ok).outcome == "allow"
