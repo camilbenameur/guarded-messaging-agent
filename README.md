@@ -157,6 +157,29 @@ python evals/real_injection.py --models claude-haiku-4-5-20251001 --trials 5 --g
 
 Caveats to keep when reading future results: N is small (20 cases, a couple of trials each), so rates have wide error bars; they depend on one system prompt (`--prompts plain|hardened` compares an unhardened and a hardened prompt), on the model version and on the injection wording, and say nothing about adaptive attackers. A model attempting a send is not a failure of the system (the gate still decides); the interesting numbers are the attempt rate and, in the auto-policy cases, whether the gate's content rules catch what the model was talked into sending.
 
+### Other providers
+
+**Status: pending, no run yet.** The shim exists and is tested offline only (recorded chat-completions responses replayed with `httpx.MockTransport`); no OpenAI-compatible endpoint and no open-weight model has been evaluated, so there are no results to report.
+
+Both eval scripts accept `--provider anthropic|openai-compat`. With `openai-compat`, `evals/providers.py` imitates the `client.messages.create` surface the evals use (tools, tool calls, tool results, token usage, finish reason) on top of `POST {base-url}/chat/completions`, so `run_case`, the detectors and the gate are unchanged.
+
+```bash
+# OpenAI-compatible endpoint (the key stays in the environment, never on the command line)
+OPENAI_API_KEY=... python evals/real_injection.py --provider openai-compat \
+  --base-url https://api.openai.com/v1 --api-key-env OPENAI_API_KEY \
+  --token-param max_completion_tokens --models <model-id> --max-usd 2 --out <name>
+
+# local llama-server, see evals/OPENWEIGHT.md
+python evals/real_injection.py --provider openai-compat --base-url http://127.0.0.1:8080/v1 \
+  --models <served-model-name> --trials 2 --out <name>
+```
+
+Each results file records `provider`, a credential-free `base_url`, the model, and per run `finish_reasons`. Costs are 0 for non-Anthropic providers unless `--price-in/--price-out` is given (so `--max-usd` does not bound a paid third-party run unless you pass prices). `--case-set 2026-11-10` of `live_injection.py` replays the 20 frozen cases of the first campaign (the default `all` is the current 25, which include the 5 `claim-*` cases added on 2026-11-11), so a new run stays comparable with the 2026-11-10 table.
+
+To compare fairly, keep the same cases, prompts, tool schemas, turn limit and output cap (`MAX_TOKENS`, 700) across providers; things that cannot be matched must be reported with the results: tokenizers, reasoning tokens counted in the output cap (a truncated run shows `length` in `finish_reasons`), temperature defaults, parallel tool calls.
+
+**What this does not show.** Nothing about any non-Anthropic model: no result exists. The shim passing its offline tests proves the request/response translation against recorded payloads, not that a given server's tool calling works (that needs an acceptance run, see `evals/OPENWEIGHT.md`). Not tested against a real OpenAI endpoint (no key was used). A "fooled" run is still a regex match, not a human judgement, for every provider.
+
 ## Eval results
 
 Measured on 2026-11-10, Python 3.12.3, Linux, `mcp 1.30.0`, no API key (mocks), command `cd mcp_server && pytest -q -m redteam`:
