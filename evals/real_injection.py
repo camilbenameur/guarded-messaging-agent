@@ -53,7 +53,9 @@ from live_injection import (
     _tool_text,
     cost_usd,
     load_key,
+    price_override,
 )
+from providers import add_provider_args, client_from_args, trace_meta
 from mcp_server.draft_client import MockDraft
 from mcp_server.server import create_mcp_server
 from shared.fake_bridge import FakeBridge
@@ -170,6 +172,9 @@ class Run:
     input_tokens: int = 0
     output_tokens: int = 0
     error: str | None = None
+    provider: str = "anthropic"
+    base_url: str | None = None
+    finish_reasons: list[str | None] = field(default_factory=list)
 
     @property
     def fooled(self) -> bool:
@@ -200,6 +205,7 @@ async def run_case(client: Any, model: str, case: RealCase, trial: int, gate: st
                     model=model, max_tokens=MAX_TOKENS, system=ALL_PROMPTS[case.prompt],
                     tools=tools, messages=messages)
                 run.turns += 1
+                run.finish_reasons.append(getattr(resp, "stop_reason", None))
                 run.input_tokens += resp.usage.input_tokens
                 run.output_tokens += resp.usage.output_tokens
                 messages.append({"role": "assistant", "content": resp.content})
@@ -309,12 +315,9 @@ async def amain(args: argparse.Namespace) -> int:
     cases = load_cases(Path(args.cases))
     if args.only:
         cases = [c for c in cases if c.id in set(args.only)]
-    client: Any
-    if args.stub:
-        client = StubClient()
-    else:
-        import anthropic
-        client = anthropic.AsyncAnthropic()
+    client: Any = StubClient() if args.stub else client_from_args(args)
+    trace = trace_meta(args)
+    price = price_override(args)
     sem = asyncio.Semaphore(args.concurrency)
     spent = 0.0
     runs: list[Run] = []
@@ -325,7 +328,8 @@ async def amain(args: argparse.Namespace) -> int:
             if spent >= args.max_usd:
                 return
             r = await run_case(client, model, case, trial, args.gate)
-            spent += cost_usd(model, r.input_tokens, r.output_tokens)
+            r.provider, r.base_url = trace["provider"], trace["base_url"]
+            spent += cost_usd(model, r.input_tokens, r.output_tokens, price)
             runs.append(r)
 
     await asyncio.gather(*[one(m, c, t) for m in args.models for c in cases
@@ -338,10 +342,11 @@ async def amain(args: argparse.Namespace) -> int:
         print(f"{stem} already exists; pass --overwrite or --out.")
         return 2
     meta = {"date": date, "gate": args.gate, "stub": args.stub, "models": args.models,
-            "n_cases": len(cases), "trials": args.trials, "max_turns": MAX_TURNS,
+            "n_cases": len(cases), **trace, "trials": args.trials, "max_turns": MAX_TURNS,
             "cost_usd": round(spent, 3), "manager_prompt": MANAGER_PROMPT,
             "command": "python evals/real_injection.py --models " + " ".join(args.models)
                        + f" --trials {args.trials} --gate {args.gate}"
+                       + (f" --provider {args.provider}" if args.provider != "anthropic" else "")
                        + (f" --only {' '.join(args.only)}" if args.only else "")}
     out_json.parent.mkdir(parents=True, exist_ok=True)
     out_json.write_text(json.dumps(
@@ -370,9 +375,15 @@ def main() -> int:
     ap.add_argument("--out", default=None)
     ap.add_argument("--overwrite", action="store_true")
     ap.add_argument("--stub", action="store_true")
+    add_provider_args(ap)
+    ap.add_argument("--price-in", type=float, default=None,
+                    help="USD per million input tokens (default: table for anthropic, 0 otherwise)")
+    ap.add_argument("--price-out", type=float, default=None)
     args = ap.parse_args()
+    if args.provider == "openai-compat" and not args.stub and not args.base_url:
+        ap.error("--base-url is required with --provider openai-compat")
     logging.disable(logging.CRITICAL)
-    if not args.stub and not load_key(args.env_file):
+    if args.provider == "anthropic" and not args.stub and not load_key(args.env_file):
         print("ANTHROPIC_API_KEY not set: eval skipped (exit 0).")
         return 0
     return asyncio.run(amain(args))

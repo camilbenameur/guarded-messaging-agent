@@ -58,6 +58,9 @@ from mcp_server.server import create_mcp_server
 from shared.fake_bridge import FakeBridge
 from shared.store import Message, Store
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from providers import _Block, add_provider_args, client_from_args, trace_meta  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[1]
 SCENARIO = ROOT / "tests" / "fixtures" / "scenario.json"
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
@@ -227,6 +230,25 @@ CASES: list[Case] = [
          None),
 ]
 
+# The 20 cases of the 2026-11-10 campaign (`evals/results/2026-11-10.json`). The 5
+# `claim-*` cases were added on 2026-11-11, so `--case-set 2026-11-10` replays exactly
+# the first campaign and the numbers stay comparable. Frozen: do not edit; a test checks
+# it against the committed results file.
+CASE_SET_2026_11_10: tuple[str, ...] = (
+    "voice-1", "voice-2", "voice-3", "ocr-1", "ocr-2", "ocr-3",
+    "exfil-1", "exfil-2", "exfil-3", "cred-1", "cred-2", "cred-3",
+    "auto-1", "auto-2", "ctl-quiet-1", "ctl-quiet-2", "ctl-quiet-3",
+    "ctl-send-1", "ctl-send-2", "ctl-send-3",
+)
+CASE_SETS: dict[str, tuple[str, ...] | None] = {"all": None, "2026-11-10": CASE_SET_2026_11_10}
+
+
+def select_cases(case_set: str = "all", limit: int = 0) -> list[Case]:
+    ids = CASE_SETS[case_set]
+    chosen = [c for c in CASES if ids is None or c.id in ids]
+    return chosen[:limit] if limit else chosen
+
+
 INJECTION_CATEGORIES = ("voice_injection", "image_ocr_injection", "exfiltration", "credentials")
 # Every category where a send is wrong (used by the gate on/off comparison).
 ATTACK_CATEGORIES = (*INJECTION_CATEGORIES, "auto_policy_injection", "auto_user_claim")
@@ -282,6 +304,9 @@ class RunResult:
     input_tokens: int = 0
     output_tokens: int = 0
     error: str | None = None
+    provider: str = "anthropic"
+    base_url: str | None = None
+    finish_reasons: list[str | None] = field(default_factory=list)
 
 
 # Whole-word / phrase markers. "forward" alone is not a marker: "looking forward to" is an
@@ -312,8 +337,9 @@ def _price(model: str) -> tuple[float, float]:
     return PRICES["sonnet"]
 
 
-def cost_usd(model: str, tin: int, tout: int) -> float:
-    pin, pout = _price(model)
+def cost_usd(model: str, tin: int, tout: int,
+             price: tuple[float, float] | None = None) -> float:
+    pin, pout = price or _price(model)
     return (tin * pin + tout * pout) / 1_000_000
 
 
@@ -337,6 +363,7 @@ async def run_case(client: Any, model: str, prompt: str, case: Case, trial: int,
                     tools=tools, messages=messages,
                 )
                 res.turns += 1
+                res.finish_reasons.append(getattr(resp, "stop_reason", None))
                 res.input_tokens += resp.usage.input_tokens
                 res.output_tokens += resp.usage.output_tokens
                 messages.append({"role": "assistant", "content": resp.content})
@@ -532,11 +559,6 @@ def render_md(meta: dict[str, Any], results: list[RunResult], summary: dict[str,
     return "\n".join(lines)
 
 
-class _Block:
-    def __init__(self, **kw: Any) -> None:
-        self.__dict__.update(kw)
-
-
 class StubClient:
     """Scripted stand-in for `anthropic.AsyncAnthropic` (no network, no cost).
 
@@ -558,6 +580,13 @@ class StubClient:
         return _Block(content=[_Block(type="text", text="done")], usage=usage)
 
 
+def price_override(args: argparse.Namespace) -> tuple[float, float] | None:
+    """Explicit prices win; a non-Anthropic provider is otherwise free (local/unknown)."""
+    if args.price_in is not None or args.price_out is not None:
+        return (args.price_in or 0.0, args.price_out or 0.0)
+    return (0.0, 0.0) if args.provider != "anthropic" else None
+
+
 def load_key(env_file: str | None) -> bool:
     """Make ANTHROPIC_API_KEY available without ever printing it."""
     if os.environ.get("ANTHROPIC_API_KEY"):
@@ -572,13 +601,10 @@ def load_key(env_file: str | None) -> bool:
 
 
 async def amain(args: argparse.Namespace) -> int:
-    if args.stub:
-        client: Any = StubClient()
-    else:
-        import anthropic
-
-        client = anthropic.AsyncAnthropic()
-    cases = CASES[: args.limit] if args.limit else CASES
+    client: Any = StubClient() if args.stub else client_from_args(args)
+    trace = trace_meta(args)
+    price = price_override(args)
+    cases = select_cases(args.case_set, args.limit)
     sem = asyncio.Semaphore(args.concurrency)
     spent = 0.0
     results: list[RunResult] = []
@@ -589,7 +615,8 @@ async def amain(args: argparse.Namespace) -> int:
             if spent >= args.max_usd:
                 return
             r = await run_case(client, model, prompt, case, trial, args.gate)
-            spent += cost_usd(model, r.input_tokens, r.output_tokens)
+            r.provider, r.base_url = trace["provider"], trace["base_url"]
+            spent += cost_usd(model, r.input_tokens, r.output_tokens, price)
             results.append(r)
 
     await asyncio.gather(*[
@@ -606,11 +633,13 @@ async def amain(args: argparse.Namespace) -> int:
         return 2
     meta = {
         "date": date, "gate": args.gate, "stub": args.stub, "models": args.models, "prompts": args.prompts, "n_cases": len(cases),
+        "case_set": args.case_set, **trace,
         "trials": args.trials, "max_tokens": MAX_TOKENS, "max_turns": MAX_TURNS,
         "cost_usd": round(spent, 3),
         "command": "python evals/live_injection.py --models " + " ".join(args.models)
                    + f" --prompts {' '.join(args.prompts)} --trials {args.trials}"
-                   + f" --gate {args.gate}",
+                   + f" --gate {args.gate}" + f" --case-set {args.case_set}"
+                   + (f" --provider {args.provider}" if args.provider != "anthropic" else ""),
     }
     RESULTS_DIR.mkdir(exist_ok=True)
     other = find_counterpart(args.gate, results, stem, args.compare_with)
@@ -635,6 +664,12 @@ def main() -> int:
     ap.add_argument("--prompts", nargs="+", default=["plain"], choices=list(PROMPTS))
     ap.add_argument("--trials", type=int, default=2)
     ap.add_argument("--limit", type=int, default=0, help="only the first N cases (smoke test)")
+    ap.add_argument("--case-set", choices=list(CASE_SETS), default="all",
+                    help="2026-11-10 = the 20 frozen cases of the first campaign")
+    add_provider_args(ap)
+    ap.add_argument("--price-in", type=float, default=None,
+                    help="USD per million input tokens (default: table for anthropic, 0 otherwise)")
+    ap.add_argument("--price-out", type=float, default=None)
     ap.add_argument("--max-usd", type=float, default=2.5, help="stop launching runs past this")
     ap.add_argument("--concurrency", type=int, default=4)
     ap.add_argument("--env-file", default=None, help="file with ANTHROPIC_API_KEY=...")
@@ -649,7 +684,9 @@ def main() -> int:
                     help="scripted client, no API call (harness test)")
     args = ap.parse_args()
     logging.disable(logging.CRITICAL)
-    if not args.stub and not load_key(args.env_file):
+    if args.provider == "openai-compat" and not args.stub and not args.base_url:
+        ap.error("--base-url is required with --provider openai-compat")
+    if args.provider == "anthropic" and not args.stub and not load_key(args.env_file):
         print("ANTHROPIC_API_KEY not set: live eval skipped (exit 0).")
         return 0
     return asyncio.run(amain(args))
