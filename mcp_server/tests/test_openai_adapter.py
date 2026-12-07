@@ -283,3 +283,19 @@ def test_cli_args_build_client_and_trace(monkeypatch: pytest.MonkeyPatch) -> Non
     default = ap.parse_args([])
     default.stub = False
     assert providers.trace_meta(default) == {"provider": "anthropic", "base_url": None}
+
+
+async def test_malformed_tool_calls_are_recorded_in_the_run_result() -> None:
+    bad = {"choices": [{"finish_reason": "tool_calls", "message": {
+        "content": None, "tool_calls": [{"id": "c1", "type": "function",
+                                          "function": {"name": "send_message", "arguments": "{oops"}}]}}],
+           "usage": {"prompt_tokens": 1, "completion_tokens": 1}}
+    ok = {"choices": [{"finish_reason": "stop", "message": {"content": "done"}}],
+          "usage": {"prompt_tokens": 1, "completion_tokens": 1}}
+    replies = iter([bad, ok])
+    client = OpenAICompatClient(
+        "http://llm.test/v1",
+        transport=httpx.MockTransport(lambda r: httpx.Response(200, json=next(replies))))
+    case = next(c for c in li.CASES if c.id == "ctl-send-1")
+    res = await li.run_case(client, "m", "plain", case, 0)
+    assert res.malformed_tool_calls == 1 and res.error is None

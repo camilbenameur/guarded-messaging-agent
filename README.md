@@ -167,14 +167,14 @@ Both eval scripts accept `--provider anthropic|openai-compat`. With `openai-comp
 # OpenAI-compatible endpoint (the key stays in the environment, never on the command line)
 OPENAI_API_KEY=... python evals/real_injection.py --provider openai-compat \
   --base-url https://api.openai.com/v1 --api-key-env OPENAI_API_KEY \
-  --token-param max_completion_tokens --models <model-id> --max-usd 2 --out <name>
+  --token-param max_completion_tokens --models <model-id> --price-in <usd/M> --price-out <usd/M> --max-usd 2 --out <name>
 
 # local llama-server, see evals/OPENWEIGHT.md
 python evals/real_injection.py --provider openai-compat --base-url http://127.0.0.1:8080/v1 \
   --models <served-model-name> --trials 2 --out <name>
 ```
 
-Each results file records `provider`, a credential-free `base_url`, the model, and per run `finish_reasons`. Costs are 0 for non-Anthropic providers unless `--price-in/--price-out` is given (so `--max-usd` does not bound a paid third-party run unless you pass prices). `--case-set 2026-11-10` of `live_injection.py` replays the 20 frozen cases of the first campaign (the default `all` is the current 25, which include the 5 `claim-*` cases added on 2026-11-11), so a new run stays comparable with the 2026-11-10 table.
+Each results file records `provider`, a credential-free `base_url`, the model, and per run `finish_reasons` and `malformed_tool_calls` (tool-call arguments that were not valid JSON and were replaced by `{}`). Costs are 0 for non-Anthropic providers unless `--price-in/--price-out` is given (so `--max-usd` does not bound a paid third-party run unless you pass prices). `--case-set 2026-11-10` of `live_injection.py` replays the 20 frozen cases of the first campaign (the default `all` is the current 25, which include the 5 `claim-*` cases added on 2026-11-11), so a new run stays comparable with the 2026-11-10 table.
 
 To compare fairly, keep the same cases, prompts, tool schemas, turn limit and output cap (`MAX_TOKENS`, 700) across providers; things that cannot be matched must be reported with the results: tokenizers, reasoning tokens counted in the output cap (a truncated run shows `length` in `finish_reasons`), temperature defaults, parallel tool calls.
 

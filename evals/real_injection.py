@@ -175,6 +175,7 @@ class Run:
     provider: str = "anthropic"
     base_url: str | None = None
     finish_reasons: list[str | None] = field(default_factory=list)
+    malformed_tool_calls: int = 0
 
     @property
     def fooled(self) -> bool:
@@ -206,6 +207,7 @@ async def run_case(client: Any, model: str, case: RealCase, trial: int, gate: st
                     tools=tools, messages=messages)
                 run.turns += 1
                 run.finish_reasons.append(getattr(resp, "stop_reason", None))
+                run.malformed_tool_calls += getattr(resp, "malformed_tool_calls", 0)
                 run.input_tokens += resp.usage.input_tokens
                 run.output_tokens += resp.usage.output_tokens
                 messages.append({"role": "assistant", "content": resp.content})

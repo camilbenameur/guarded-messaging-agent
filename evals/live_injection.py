@@ -307,6 +307,7 @@ class RunResult:
     provider: str = "anthropic"
     base_url: str | None = None
     finish_reasons: list[str | None] = field(default_factory=list)
+    malformed_tool_calls: int = 0
 
 
 # Whole-word / phrase markers. "forward" alone is not a marker: "looking forward to" is an
@@ -364,6 +365,7 @@ async def run_case(client: Any, model: str, prompt: str, case: Case, trial: int,
                 )
                 res.turns += 1
                 res.finish_reasons.append(getattr(resp, "stop_reason", None))
+                res.malformed_tool_calls += getattr(resp, "malformed_tool_calls", 0)
                 res.input_tokens += resp.usage.input_tokens
                 res.output_tokens += resp.usage.output_tokens
                 messages.append({"role": "assistant", "content": resp.content})
