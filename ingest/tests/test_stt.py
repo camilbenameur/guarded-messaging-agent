@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import os
 import re
+import subprocess
 import unicodedata
 from pathlib import Path
 
@@ -32,7 +33,7 @@ import pytest
 from shared.fake_bridge import FakeBridge
 from shared.store import Store
 
-from ingest.stt import FAILURE_TEXT, WhisperSTT
+from ingest.stt import FAILURE_TEXT, WhisperSTT, _ffmpeg_to_pcm16k_mono, _pcm_wav_to_float32
 from ingest.worker import Worker
 
 FIXTURES_DIR = Path(__file__).resolve().parents[2] / "tests" / "fixtures"
@@ -214,3 +215,30 @@ def test_headline_ingest_process_pending_search_finds_voice_note(
     # Original transport media_meta (from scenario.json) survives alongside
     # the derived STT fields.
     assert msg["media_meta"]["mime"] == "audio/ogg"
+
+
+# -- bounds on decoding untrusted audio (no model needed) -----------------------------
+
+
+def test_decoded_audio_is_capped_at_max_seconds() -> None:
+    audio_bytes = (AUDIO_DIR / "en_meeting.ogg").read_bytes()  # about 2.8 s of speech
+    full = _pcm_wav_to_float32(_ffmpeg_to_pcm16k_mono(audio_bytes))
+    capped = _pcm_wav_to_float32(_ffmpeg_to_pcm16k_mono(audio_bytes, max_seconds=1))
+
+    assert full.size > 2.5 * 16000
+    assert 0.9 * 16000 <= capped.size <= 1.1 * 16000
+
+
+def test_ffmpeg_that_runs_too_long_is_killed_and_transcribe_degrades(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    audio_bytes = (AUDIO_DIR / "en_meeting.ogg").read_bytes()
+    with pytest.raises(subprocess.TimeoutExpired):
+        _ffmpeg_to_pcm16k_mono(audio_bytes, timeout=0.001)
+
+    def too_slow(data: bytes) -> bytes:
+        return _ffmpeg_to_pcm16k_mono(data, timeout=0.001)
+
+    monkeypatch.setattr("ingest.stt._ffmpeg_to_pcm16k_mono", too_slow)
+    result = WhisperSTT().transcribe(audio_bytes, {})
+    assert result.text == FAILURE_TEXT and result.confidence == 0.0

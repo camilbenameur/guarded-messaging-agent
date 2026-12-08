@@ -61,17 +61,32 @@ def _pick_device() -> tuple[str, str]:
     return "cpu", "int8"
 
 
-def _ffmpeg_to_pcm16k_mono(audio_bytes: bytes) -> bytes:
+#: Bounds on decoding an untrusted voice note. Anyone can send one, and a tiny
+#: Opus file can decode to hours of audio (about 115 MB of PCM per hour at
+#: 16 kHz), so the decoded length and the ffmpeg run time are both capped.
+#: A note longer than the cap is transcribed up to the cap only.
+MAX_AUDIO_SECONDS = 900
+FFMPEG_TIMEOUT_S = 120
+
+
+def _ffmpeg_to_pcm16k_mono(
+    audio_bytes: bytes,
+    max_seconds: float = MAX_AUDIO_SECONDS,
+    timeout: float = FFMPEG_TIMEOUT_S,
+) -> bytes:
     """Run the ffmpeg subprocess step: arbitrary input audio
-    (Telegram voice notes are OGG/Opus) -> 16kHz mono 16-bit PCM WAV bytes.
+    (Telegram voice notes are OGG/Opus) -> 16kHz mono 16-bit PCM WAV bytes,
+    at most `max_seconds` long, killed after `timeout` seconds.
     ffmpeg is installed in the `ingest` image (see `ingest/Dockerfile`).
-    Raises `OSError`/`subprocess.CalledProcessError` on anything ffmpeg
-    can't decode — callers turn that into the failure sentinel.
+    Raises `OSError`/`subprocess.CalledProcessError`/`subprocess.TimeoutExpired`
+    on anything ffmpeg can't decode in time — callers turn that into the
+    failure sentinel.
     """
     ffmpeg = shutil.which("ffmpeg") or "ffmpeg"
     proc = subprocess.run(
         [
             ffmpeg,
+            "-nostdin",
             "-hide_banner",
             "-loglevel",
             "error",
@@ -82,6 +97,8 @@ def _ffmpeg_to_pcm16k_mono(audio_bytes: bytes) -> bytes:
             "16000",
             "-ac",
             "1",
+            "-t",
+            str(max_seconds),
             "-f",
             "wav",
             "pipe:1",
@@ -89,6 +106,7 @@ def _ffmpeg_to_pcm16k_mono(audio_bytes: bytes) -> bytes:
         input=audio_bytes,
         capture_output=True,
         check=True,
+        timeout=timeout,
     )
     return proc.stdout
 
@@ -168,7 +186,13 @@ class WhisperSTT:
         try:
             wav_bytes = _ffmpeg_to_pcm16k_mono(audio_bytes)
             audio = _pcm_wav_to_float32(wav_bytes)
-        except (OSError, subprocess.CalledProcessError, ValueError, wave.Error) as exc:
+        except (
+            OSError,
+            subprocess.CalledProcessError,
+            subprocess.TimeoutExpired,
+            ValueError,
+            wave.Error,
+        ) as exc:
             logger.warning("stt.normalize_failed", extra={"error": str(exc)})
             return _FAILURE
 
