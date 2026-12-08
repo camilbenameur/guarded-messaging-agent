@@ -17,6 +17,12 @@ services:
       - ./data/telegram:/telegram
     environment:
       TELEGRAM_SESSION_PATH: /telegram/gma.session
+      # With BRIDGE=fake (the default) the worker needs a scenario to replay, or
+      # `python -m ingest` prints an error and exits. Default to the committed
+      # synthetic one; set BRIDGE_SCENARIO in .env to use another, or BRIDGE=telegram.
+      BRIDGE_SCENARIO: ${BRIDGE_SCENARIO:-/app/tests/fixtures/scenario.json}
+    # Voice notes are untrusted input decoded and transcribed here: bound the memory.
+    mem_limit: 3g
 
   mcp:
     build:

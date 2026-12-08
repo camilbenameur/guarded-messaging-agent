@@ -227,6 +227,8 @@ curl http://localhost:8808/health        # {"status":"ok"}
 # any MCP client can connect to http://localhost:8808/mcp
 ```
 
+With the default `BRIDGE=fake`, the `ingest` container replays the committed synthetic scenario (`/app/tests/fixtures/scenario.json`, override with `BRIDGE_SCENARIO` in `.env`); `BRIDGE=telegram` needs the credentials described below. `docker compose up -d --build mcp` starts the MCP server alone.
+
 ### Connect your Telegram
 
 Optional. Everything above works without it. This reads **your own account's** chats (a user session, not a bot), so do it on a machine you trust.
