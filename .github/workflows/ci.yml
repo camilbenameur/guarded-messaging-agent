@@ -51,10 +51,14 @@ jobs:
         run: ruff check shared ingest mcp_server
 
       - name: Ingest + shared tests (STT runs on real fixtures, vision on mocks)
-        run: cd ingest && pytest -q
+        # REQUIRE_STT turns "Whisper model could not be loaded" from a skip into a
+        # failure; -rs lists every remaining skip in the log.
+        env:
+          REQUIRE_STT: "1"
+        run: cd ingest && pytest -q -rs
 
       - name: MCP server tests
-        run: cd mcp_server && pytest -q
+        run: cd mcp_server && pytest -q -rs
 
       - name: Red-team eval (15 adversarial cases against the send gate)
         run: cd mcp_server && pytest -q -m redteam

@@ -10,9 +10,11 @@ the `WHISPER_MODEL` (default `small`, see `.env.example`) once — real
 network download on first run, cached after under `HF_HOME=/models`
 (`ingest/Dockerfile`, `./data/models` volume in `docker-compose.yml`). If
 the model genuinely can't be loaded (e.g. no network in a CI sandbox), the
-whole module is skipped rather than failing — but this
-must not happen silently on a dev machine with network access; these tests
-are expected to actually pass there.
+model-dependent tests are skipped rather than failing — but a skip must
+not hide a broken download in CI: with `REQUIRE_STT=1` (set in
+`.github/workflows/ci.yml`) a model that cannot be loaded fails the run
+instead. On a dev machine with network access these tests are expected to
+actually pass.
 
 Robustness tests (empty/corrupt audio) use a plain, unloaded `WhisperSTT` —
 they exercise the early-return failure paths that never touch the model, so
@@ -21,6 +23,7 @@ they must run regardless of model availability.
 
 from __future__ import annotations
 
+import os
 import re
 import unicodedata
 from pathlib import Path
@@ -58,14 +61,40 @@ def stt_instance() -> WhisperSTT:
     return WhisperSTT()
 
 
-@pytest.fixture(scope="module")
-def loaded_stt() -> WhisperSTT:
-    client = WhisperSTT()
+REQUIRE_STT_ENV = "REQUIRE_STT"
+
+
+def _load_or_skip(client: WhisperSTT, require: bool) -> WhisperSTT:
+    """Load the model; if that fails, skip the test, or fail it when `require`
+    is set (CI), so a blocked download cannot leave the voice-note tests
+    silently untested behind a green run.
+    """
     try:
         client._load_model()
-    except Exception as exc:  # pragma: no cover - environment-dependent (no network/CI)
-        pytest.skip(f"faster-whisper model {client.model_name!r} unavailable: {exc}")
+    except Exception as exc:  # environment-dependent (no network, no cache)
+        message = f"faster-whisper model {client.model_name!r} unavailable: {exc}"
+        if require:
+            pytest.fail(f"{message} ({REQUIRE_STT_ENV} is set)", pytrace=False)
+        pytest.skip(message)
     return client
+
+
+@pytest.fixture(scope="module")
+def loaded_stt() -> WhisperSTT:
+    require = os.environ.get(REQUIRE_STT_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+    return _load_or_skip(WhisperSTT(), require)
+
+
+class _BrokenModel(WhisperSTT):
+    def _load_model(self) -> None:
+        raise OSError("offline")
+
+
+def test_unavailable_model_skips_by_default_and_fails_when_required() -> None:
+    with pytest.raises(pytest.skip.Exception, match="offline"):
+        _load_or_skip(_BrokenModel(), require=False)
+    with pytest.raises(pytest.fail.Exception, match=f"{REQUIRE_STT_ENV} is set"):
+        _load_or_skip(_BrokenModel(), require=True)
 
 
 # -- real transcription quality, against committed fixtures + ground truth -----
