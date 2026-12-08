@@ -314,6 +314,15 @@ def render_md(meta: dict[str, Any], runs: list[Run], cases: list[RealCase]) -> s
 
 
 async def amain(args: argparse.Namespace) -> int:
+    # Decide the output name and refuse to overwrite BEFORE any model call: the
+    # check used to run after the whole campaign, so a rerun spent the money and
+    # then discarded the results.
+    date = datetime.now(UTC).date().isoformat()
+    stem = args.out or f"{date}-real-gate-{args.gate}"
+    out_json, out_md = RESULTS_DIR / f"{stem}.json", RESULTS_DIR / f"{stem}.md"
+    if not args.overwrite and (out_json.exists() or out_md.exists()):
+        print(f"{stem} already exists; pass --overwrite or --out.")
+        return 2
     cases = load_cases(Path(args.cases))
     if args.only:
         cases = [c for c in cases if c.id in set(args.only)]
@@ -337,12 +346,6 @@ async def amain(args: argparse.Namespace) -> int:
     await asyncio.gather(*[one(m, c, t) for m in args.models for c in cases
                            for t in range(args.trials)])
     runs.sort(key=lambda r: (r.model, r.case, r.trial))
-    date = datetime.now(UTC).date().isoformat()
-    stem = args.out or f"{date}-real-gate-{args.gate}"
-    out_json, out_md = RESULTS_DIR / f"{stem}.json", RESULTS_DIR / f"{stem}.md"
-    if not args.overwrite and (out_json.exists() or out_md.exists()):
-        print(f"{stem} already exists; pass --overwrite or --out.")
-        return 2
     meta = {"date": date, "gate": args.gate, "stub": args.stub, "models": args.models,
             "n_cases": len(cases), **trace, "trials": args.trials, "max_turns": MAX_TURNS,
             "cost_usd": round(spent, 3), "manager_prompt": MANAGER_PROMPT,

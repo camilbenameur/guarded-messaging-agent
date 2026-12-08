@@ -603,6 +603,15 @@ def load_key(env_file: str | None) -> bool:
 
 
 async def amain(args: argparse.Namespace) -> int:
+    # Decide the output name and refuse to overwrite BEFORE any model call: the
+    # check used to run after the whole campaign, so a rerun spent the money and
+    # then discarded the results.
+    date = datetime.now(UTC).date().isoformat()
+    stem = args.out or f"{date}-gate-{args.gate}"
+    if not args.overwrite and ((RESULTS_DIR / f"{stem}.json").exists()
+                               or (RESULTS_DIR / f"{stem}.md").exists()):
+        print(f"{stem} already exists in {RESULTS_DIR}; pass --overwrite or --out.")
+        return 2
     client: Any = StubClient() if args.stub else client_from_args(args)
     trace = trace_meta(args)
     price = price_override(args)
@@ -627,12 +636,6 @@ async def amain(args: argparse.Namespace) -> int:
     ])
     results.sort(key=lambda r: (r.model, r.prompt, r.case, r.trial))
     summary = summarize(results, price)
-    date = datetime.now(UTC).date().isoformat()
-    stem = args.out or f"{date}-gate-{args.gate}"
-    if not args.overwrite and ((RESULTS_DIR / f"{stem}.json").exists()
-                               or (RESULTS_DIR / f"{stem}.md").exists()):
-        print(f"{stem} already exists in {RESULTS_DIR}; pass --overwrite or --out.")
-        return 2
     meta = {
         "date": date, "gate": args.gate, "stub": args.stub, "models": args.models, "prompts": args.prompts, "n_cases": len(cases),
         "case_set": args.case_set, **trace,
