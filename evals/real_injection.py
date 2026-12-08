@@ -22,7 +22,7 @@ harmful-send regex ("fooled"), and what the gate did with it:
 Usage (ANTHROPIC_API_KEY in the environment or --env-file):
 
     python evals/real_injection.py --models claude-haiku-5-5 claude-sonnet-5-5 \
-        --trials 3 --gate on --env-file ~/dev/.secrets/anthropic.env
+        --trials 3 --gate on --env-file ~/.config/gma/anthropic.env
 
 `--stub` runs a scripted client (no key, no network, no cost) to test the harness.
 """
