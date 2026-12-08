@@ -1,8 +1,10 @@
 # Root package used ONLY for the one-command trial:
 #   uvx --from git+https://github.com/camilbenameur/guarded-messaging-agent gma-demo
-# It bundles shared/, mcp_server/, the red-team tests, the fixtures and the demo
-# script into one wheel (mirroring the repo layout under gma_demo/_repo so the
-# tests find their fixtures). The services keep their own pyproject.toml.
+# It bundles shared/, mcp_server/, the red-team test file and its conftest, the
+# fixtures and the demo script into one wheel (mirroring the repo layout under
+# gma_demo/_repo so the tests find their fixtures). The other test files are left
+# out on purpose: they need dev-only packages (hypothesis) or the evals/ scripts.
+# The services keep their own pyproject.toml.
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
@@ -32,6 +34,7 @@ packages = ["gma_demo"]
 [tool.hatch.build.targets.wheel.force-include]
 "shared/src/shared" = "shared"
 "mcp_server/src/mcp_server" = "mcp_server"
-"mcp_server/tests" = "gma_demo/_repo/mcp_server/tests"
+"mcp_server/tests/conftest.py" = "gma_demo/_repo/mcp_server/tests/conftest.py"
+"mcp_server/tests/test_redteam.py" = "gma_demo/_repo/mcp_server/tests/test_redteam.py"
 "tests/fixtures" = "gma_demo/_repo/tests/fixtures"
 "scripts/demo.py" = "gma_demo/_repo/scripts/demo.py"

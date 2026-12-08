@@ -18,7 +18,7 @@ def main() -> None:
         [
             sys.executable, "-m", "pytest", "-q", "-m", "redteam",
             "-p", "no:cacheprovider", "-o", "markers=redteam: adversarial guardrail eval",
-            "--rootdir", str(_REPO), str(_REPO / "mcp_server" / "tests"),
+            "--rootdir", str(_REPO), str(_REPO / "mcp_server" / "tests" / "test_redteam.py"),
         ]
     )
     if code != 0:

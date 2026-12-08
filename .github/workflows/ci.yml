@@ -59,6 +59,23 @@ jobs:
       - name: Red-team eval (15 adversarial cases against the send gate)
         run: cd mcp_server && pytest -q -m redteam
 
+  # The README's one-command trial, run exactly as a visitor would run it: a
+  # fresh environment holding only the root package's runtime dependencies.
+  demo:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: One-command demo (uvx --from . gma-demo)
+        run: |
+          python -m pip install uv
+          uvx --from . gma-demo
+
   # Optional: model-in-the-loop injection eval. Skipped (steps no-op, job stays
   # green) when the ANTHROPIC_API_KEY repository secret is not configured.
   live-eval:
