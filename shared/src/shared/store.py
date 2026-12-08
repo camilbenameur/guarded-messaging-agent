@@ -200,10 +200,28 @@ class Store:
         return d
 
     @staticmethod
+    def _decode_policy(raw: Any) -> Any:
+        """Decode a stored policy without ever raising.
+
+        The column is declared `JSON`, which SQLite gives NUMERIC affinity: the
+        text `0` or `1.5` is stored as the number itself and comes back as an
+        int or float, not a string. Such a value is already the decoded policy.
+        Text that is not valid JSON is returned as-is. Either way a policy that
+        is not a dict reaches `mcp_server.policy.evaluate`, which denies it
+        (fail closed) instead of crashing the gate before it can audit.
+        """
+        if isinstance(raw, (str, bytes)):
+            try:
+                return json.loads(raw)
+            except ValueError:
+                return raw
+        return raw
+
+    @staticmethod
     def _chat_row(row: sqlite3.Row) -> dict[str, Any]:
         d = dict(row)
         if d.get("policy") is not None:
-            d["policy"] = json.loads(d["policy"])
+            d["policy"] = Store._decode_policy(d["policy"])
         if d.get("is_group") is not None:
             d["is_group"] = bool(d["is_group"])
         return d
@@ -458,7 +476,7 @@ class Store:
             ).fetchone()
         if row is None or row["policy"] is None:
             return None
-        return json.loads(row["policy"])
+        return self._decode_policy(row["policy"])
 
     def set_policy(self, chat_id: str, policy: dict[str, Any]) -> None:
         """Store the automation policy JSON for a chat (storage only — policy

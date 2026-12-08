@@ -135,3 +135,17 @@ def test_every_branch_writes_an_audit_row(gate: SendGate, store: Store) -> None:
     queued_row = next(row for row in audit if row["action"] == "send_queued")
     assert queued_row["approved_by"] is None
     assert queued_row["payload"]["reason"]
+
+
+@pytest.mark.parametrize("policy", [0, 1.5, True, "auto", [], ["auto"]])
+def test_non_dict_policy_is_denied_and_audited(
+    gate: SendGate, store: Store, bridge: FakeBridge, policy: Any
+) -> None:
+    # SQLite's NUMERIC affinity on the `policy JSON` column turns the stored
+    # text `0` into an integer; the gate must still fail closed and audit.
+    store.set_policy("chat-1", policy)
+    result = gate.request_send("chat-1", "hi")
+    assert result.status == "denied"
+    assert "malformed policy" in result.reason
+    assert bridge.outbox == []
+    assert [r["action"] for r in store.list_audit(chat_id="chat-1")] == ["send_denied"]

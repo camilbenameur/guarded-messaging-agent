@@ -195,6 +195,24 @@ def test_get_and_set_policy(store: Store) -> None:
     assert len(store.list_chats()) == 1
 
 
+@pytest.mark.parametrize("policy", [0, 1, 1.5, True, False, None, "auto", [], [1, "x"]])
+def test_non_dict_policies_round_trip_without_raising(store: Store, policy: object) -> None:
+    # The `policy JSON` column has NUMERIC affinity, so SQLite stores the text
+    # `0` as the integer 0; reading it back used to raise TypeError.
+    store.set_policy("chat-1", policy)  # type: ignore[arg-type]
+    assert store.get_policy("chat-1") == policy
+    assert store.get_chat("chat-1")["policy"] == policy  # type: ignore[index]
+    assert store.list_chats()[0]["policy"] == policy
+
+
+def test_corrupt_policy_text_is_returned_raw_not_raised(store: Store) -> None:
+    store.upsert_chat("chat-1")
+    with store._cursor() as cur:
+        cur.execute("UPDATE chats SET policy = ? WHERE chat_id = ?", ("{not json", "chat-1"))
+    assert store.get_policy("chat-1") == "{not json"
+    assert store.list_chats()[0]["policy"] == "{not json"
+
+
 # -- audit log ----------------------------------------------------------------
 
 
