@@ -24,16 +24,12 @@ jobs:
           cache: pip
 
       - name: System deps (ffmpeg decodes OGG/Opus voice notes)
+        # The distribution package, signed by the Ubuntu archive: no unpinned binary
+        # downloaded from a moving release tag and installed as root.
         run: |
-          # Static build from GitHub releases first (apt mirrors can stall); apt as a bounded fallback.
           set -e
-          if curl -fsSL --retry 3 --max-time 120 -o /tmp/ffmpeg.tar.xz \
-               https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz; then
-            tar -xf /tmp/ffmpeg.tar.xz -C /tmp
-            sudo install -m 0755 /tmp/ffmpeg-master-latest-linux64-gpl/bin/ffmpeg /tmp/ffmpeg-master-latest-linux64-gpl/bin/ffprobe /usr/local/bin/
-          else
-            timeout 300 sudo apt-get update && timeout 300 sudo apt-get install -y --no-install-recommends ffmpeg
-          fi
+          timeout 300 sudo apt-get update
+          timeout 300 sudo apt-get install -y --no-install-recommends ffmpeg
           ffmpeg -version | head -1
 
       - name: Cache Whisper model (~460 MB, downloaded on first STT test)
@@ -87,8 +83,7 @@ jobs:
     timeout-minutes: 15
     continue-on-error: true
     env:
-      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-      HAS_KEY: ${{ secrets.ANTHROPIC_API_KEY != '' }}
+      HAS_KEY: ${{ secrets.ANTHROPIC_API_KEY != '' }}  # a boolean, not the secret itself
     steps:
       - uses: actions/checkout@v4
 
@@ -103,6 +98,9 @@ jobs:
 
       - name: Live-model injection eval (small N, costs a few cents)
         if: env.HAS_KEY == 'true'
+        env:
+          # Only this step sees the key (not checkout, setup-python or pip install).
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: python evals/live_injection.py --models claude-haiku-5-5 --trials 1 --out ci
 
       - name: Note when skipped
