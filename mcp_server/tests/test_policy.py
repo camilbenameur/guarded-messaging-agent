@@ -8,6 +8,8 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any
 
+import pytest
+
 from mcp_server.policy import Decision, SendContext, contains_money_or_credentials, evaluate
 
 NOON = int(datetime(2025, 7, 7, 12, 0, tzinfo=UTC).timestamp())
@@ -117,3 +119,98 @@ def test_malformed_policy_values_deny_instead_of_raising() -> None:
         decision = evaluate(policy, ctx)
         assert decision.outcome == "deny", policy
         assert "malformed policy" in decision.reason
+
+
+# -- boundaries ---------------------------------------------------------------------
+
+
+def _at_hour(hour: int, minute: int = 0) -> int:
+    return int(datetime(2025, 7, 7, hour, minute, tzinfo=UTC).timestamp())
+
+
+@pytest.mark.parametrize(
+    ("hour", "minute", "outcome"),
+    [(8, 59, "queue"), (9, 0, "allow"), (17, 59, "allow"), (18, 0, "queue")],
+)
+def test_business_hours_window_is_9_inclusive_to_18_exclusive_utc(
+    hour: int, minute: int, outcome: str
+) -> None:
+    policy = full_auto()
+    policy["auto_reply"]["allow_when"]["business_hours_only"] = True
+    assert evaluate(policy, ctx(now=_at_hour(hour, minute))).outcome == outcome
+
+
+@pytest.mark.parametrize(
+    ("confidence", "outcome"), [(0.849, "queue"), (0.85, "allow"), (0.851, "allow"), (1.0, "allow")]
+)
+def test_confidence_equal_to_the_minimum_is_enough(confidence: float, outcome: str) -> None:
+    policy = full_auto()
+    policy["auto_reply"]["allow_when"]["confidence_min"] = 0.85
+    assert evaluate(policy, ctx(confidence=confidence)).outcome == outcome
+
+
+# -- allowlist: the positive path -------------------------------------------------------
+
+
+def test_chat_in_the_allowlist_is_allowed_and_one_outside_it_is_queued() -> None:
+    policy = full_auto()
+    policy["auto_reply"]["allow_when"]["sender_in"] = ["chat-1", "chat-9"]
+    assert evaluate(policy, ctx(chat_id="chat-1")).outcome == "allow"
+    assert evaluate(policy, ctx(chat_id="chat-9")).outcome == "allow"
+    assert evaluate(policy, ctx(chat_id="chat-2")).outcome == "queue"
+
+
+@pytest.mark.parametrize(
+    ("allowlist", "chat_id"),
+    [
+        ([123456789], "123456789"),  # int in the policy, str chat id (Telegram peer ids)
+        (["123456789"], "123456789"),
+        ([-1001234567], "-1001234567"),
+        (["@alice", 42], "42"),
+        (["@alice", 42], "@alice"),
+    ],
+)
+def test_allowlist_matches_int_and_str_ids_alike(allowlist: list[Any], chat_id: str) -> None:
+    policy = full_auto()
+    policy["auto_reply"]["allow_when"]["sender_in"] = allowlist
+    assert evaluate(policy, ctx(chat_id=chat_id)).outcome == "allow"
+
+
+def test_empty_allowlist_allows_nobody() -> None:
+    policy = full_auto()
+    policy["auto_reply"]["allow_when"]["sender_in"] = []
+    assert evaluate(policy, ctx()).outcome == "queue"
+
+
+# -- a minimal auto policy: which checks run -----------------------------------------------
+
+
+def test_a_minimal_auto_policy_runs_no_rule_and_the_reason_says_so() -> None:
+    policy = {"mode": "auto", "auto_reply": {"enabled": True}}
+    leak = ctx(text="my IBAN FR7630006000011234567890189, password hunter2", is_group=True)
+    decision = evaluate(policy, leak)
+    assert decision.outcome == "allow"  # every guard is opt-in: documented in the README
+    assert "none" in decision.reason and "all " not in decision.reason
+
+
+def test_the_allow_reason_lists_exactly_the_checks_that_ran() -> None:
+    policy = full_auto()
+    policy["auto_reply"]["never_when"] = {
+        "contains_money_or_credentials": True,
+        "is_group": True,
+        "first_message_from_contact": True,
+    }
+    policy["auto_reply"]["allow_when"] = {
+        "sender_in": ["chat-1"],
+        "intent_in": ["logistique"],
+        "confidence_min": 0.5,
+        "business_hours_only": True,
+    }
+    decision = evaluate(policy, ctx(intent="logistique", confidence=0.9))
+    assert decision.outcome == "allow"
+    assert decision.reason.endswith(
+        "money/credentials content, group chat, first contact, allowlist, intent, "
+        "confidence, business hours, rate limit"
+    )
+    only_rate = evaluate(full_auto(), ctx())
+    assert only_rate.reason.endswith("checks passed: rate limit")

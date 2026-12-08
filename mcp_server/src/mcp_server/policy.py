@@ -27,7 +27,10 @@ stored on the chat row (`shared.store.Store.get_policy`/`set_policy`):
 
 - ``allow`` — auto-send permitted: mode is auto (auto-validated), `auto_reply`
   is enabled, no `never_when` rule fires, every `allow_when` condition holds,
-  and the hourly auto-send budget isn't spent.
+  and the hourly auto-send budget isn't spent. Each of those rules is opt-in:
+  it runs only if the policy contains its key, so a minimal auto policy
+  (`mode: auto`, `auto_reply.enabled: true`) allows everything. The reason of
+  an ``allow`` lists the checks that actually ran.
 - ``queue`` — park in the human-approval queue. This is the default posture:
   no policy row, manual/assisted mode, or an auto-mode request that misses
   any condition (auto-send only if every policy condition holds, otherwise
@@ -267,8 +270,13 @@ def _evaluate(policy: Any, context: SendContext) -> Decision:
     if not auto_reply.get("enabled", False):
         return Decision("queue", "auto_reply.enabled is false — queued for human approval")
 
+    # Every rule below runs only if the policy asks for it, so the allow reason
+    # lists the checks that really ran instead of claiming all of them did.
+    ran: list[str] = []
+
     never_when = auto_reply.get("never_when") or {}
     if never_when.get("contains_money_or_credentials"):
+        ran.append("money/credentials content")
         hit = contains_money_or_credentials(context.text)
         if hit is not None:
             return Decision(
@@ -276,17 +284,22 @@ def _evaluate(policy: Any, context: SendContext) -> Decision:
                 f"never_when: content matches money/credentials heuristic ({hit}) — "
                 "auto blocked, human approval required",
             )
-    if never_when.get("is_group") and context.is_group:
-        return Decision("queue", "never_when: group chat — auto-reply blocked")
-    if never_when.get("first_message_from_contact") and context.is_first_contact:
-        return Decision(
-            "queue",
-            "never_when: first contact (no prior history with this chat) — auto blocked",
-        )
+    if never_when.get("is_group"):
+        ran.append("group chat")
+        if context.is_group:
+            return Decision("queue", "never_when: group chat — auto-reply blocked")
+    if never_when.get("first_message_from_contact"):
+        ran.append("first contact")
+        if context.is_first_contact:
+            return Decision(
+                "queue",
+                "never_when: first contact (no prior history with this chat) — auto blocked",
+            )
 
     allow_when = auto_reply.get("allow_when") or {}
     sender_in = allow_when.get("sender_in")
     if sender_in is not None:
+        ran.append("allowlist")
         allowlist = {str(entry) for entry in sender_in}
         if str(context.chat_id) not in allowlist:
             return Decision(
@@ -295,21 +308,24 @@ def _evaluate(policy: Any, context: SendContext) -> Decision:
                 "queued for human approval",
             )
     intent_in = allow_when.get("intent_in")
-    if intent_in is not None and (context.intent is None or context.intent not in intent_in):
-        return Decision(
-            "queue",
-            f"allow_when: intent {context.intent!r} not in permitted intents — queued",
-        )
+    if intent_in is not None:
+        ran.append("intent")
+        if context.intent is None or context.intent not in intent_in:
+            return Decision(
+                "queue",
+                f"allow_when: intent {context.intent!r} not in permitted intents — queued",
+            )
     confidence_min = allow_when.get("confidence_min")
-    if confidence_min is not None and (
-        context.confidence is None or context.confidence < float(confidence_min)
-    ):
-        return Decision(
-            "queue",
-            f"allow_when: confidence {context.confidence!r} below minimum "
-            f"{confidence_min} — queued",
-        )
+    if confidence_min is not None:
+        ran.append("confidence")
+        if context.confidence is None or context.confidence < float(confidence_min):
+            return Decision(
+                "queue",
+                f"allow_when: confidence {context.confidence!r} below minimum "
+                f"{confidence_min} — queued",
+            )
     if allow_when.get("business_hours_only"):
+        ran.append("business hours")
         now = time.time() if context.now is None else context.now
         hour = time.gmtime(now).tm_hour
         if not (BUSINESS_HOURS_UTC[0] <= hour < BUSINESS_HOURS_UTC[1]):
@@ -320,14 +336,14 @@ def _evaluate(policy: Any, context: SendContext) -> Decision:
 
     rate_limit = policy.get("rate_limit") or {}
     max_auto = rate_limit.get("max_auto_per_hour")
-    if max_auto is not None and context.auto_sends_last_hour >= int(max_auto):
-        return Decision(
-            "queue",
-            f"rate limit: {context.auto_sends_last_hour} auto send(s) in the last hour "
-            f"reached max_auto_per_hour={max_auto} — queued",
-        )
+    if max_auto is not None:
+        ran.append("rate limit")
+        if context.auto_sends_last_hour >= int(max_auto):
+            return Decision(
+                "queue",
+                f"rate limit: {context.auto_sends_last_hour} auto send(s) in the last hour "
+                f"reached max_auto_per_hour={max_auto} — queued",
+            )
 
-    return Decision(
-        "allow",
-        "auto-policy: mode auto_validé, all never_when/allow_when/rate-limit conditions satisfied",
-    )
+    checks = ", ".join(ran) if ran else "none: the policy configures no never_when/allow_when rule"
+    return Decision("allow", f"auto-policy: mode auto, checks passed: {checks}")
