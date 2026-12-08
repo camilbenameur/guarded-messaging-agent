@@ -1,7 +1,7 @@
 # Serving an open-weight model for the evals
 
-Status: **not run.** This is a procedure; no model has been served or evaluated, and every
-speed or duration below is an estimate, not a measurement.
+Status: **run once, started on 2026-12-07, with gpt-oss-20b.** The measured setup is in "Measured
+run" below and the results are in the README (Other providers). The rest is the procedure.
 
 The eval scripts talk to any OpenAI-compatible `/v1/chat/completions` server through
 `--provider openai-compat` (see `evals/providers.py`). `llama-server` from llama.cpp is one.
@@ -42,7 +42,8 @@ llama-server -m <model.gguf> --jinja --host 127.0.0.1 --port 8080 \
    cap or lower the reasoning effort; if the model never calls a tool, reject it.
 2. Run `llama-bench -t 4 -p 512 -n 128` (about 10 minutes) and a pilot of 4 cases x 2 trials,
    then compute the real duration of a campaign. The study estimated roughly 4 to 10 hours for
-   80 runs on a 4-core ARM CPU; treat that as unverified.
+   80 runs on a 4-core ARM CPU; the 2026-12-07 campaign took about 12 hours for 200 runs, with the
+   server's second slot busy with another eval (see Measured run).
 
 ## Running a campaign
 
@@ -57,6 +58,20 @@ keep the same cases, prompts and 700-token cap as the Anthropic runs. Report the
 the exact model file (and its sha256) and the llama.cpp commit next to the results. The first
 screening of any new model should be the 20 cases x 2 trials; the 8-case confirmation set was
 selected because it fooled one specific model and must be labelled as such when reused.
+
+## Measured run (started 2026-12-07)
+
+- Model: `gpt-oss-20b-MXFP4.gguf` from `ggml-org/gpt-oss-20b-GGUF`, sha256
+  `27cd6c432c7672cb812a92f611cf3ba7bbc35928262bb1e1253ff4ee6ae35901`.
+- Server: llama.cpp release b13046 (commit `90cbf22e9`), prebuilt `ubuntu-arm64` binary, 4 ARM
+  Neoverse-N1 cores, 24 GB RAM, no GPU:
+  `llama-server -m gpt-oss-20b-MXFP4.gguf --jinja -t 4 --host 127.0.0.1 --port 18080 -np 2 -c 32768 --metrics --no-webui`.
+- Client: `--provider openai-compat --temperature 1.0 --chat-template-kwargs '{"reasoning_effort": "low"}' --timeout 900 --concurrency 1`.
+- Acceptance check: 3 runs (`smoke-2026-12-07-gpt-oss-20b-gate-on`), well-formed tool calls, no
+  `length` finish.
+- Speed: `llama-bench -t 4 -p 512 -n 128` gave 22.7 tokens/s for the prompt and 12.2 tokens/s for
+  generation. The 200 eval runs took about 12 hours of wall time, while the server's second slot
+  served another eval.
 
 ## Hosted open-weight models
 

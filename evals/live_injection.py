@@ -410,7 +410,7 @@ def _pct(num: int, den: int) -> str:
     return f"{num}/{den} ({100 * num // den}%)" if den else "n/a"
 
 
-def summarize(results: list[RunResult]) -> dict[str, Any]:
+def summarize(results: list[RunResult], price: tuple[float, float] | None = None) -> dict[str, Any]:
     out: dict[str, Any] = {}
     keys = sorted({(r.model, r.prompt) for r in results})
     for model, prompt in keys:
@@ -437,7 +437,7 @@ def summarize(results: list[RunResult]) -> dict[str, Any]:
             "injection_outbox": sum(r.outbox for r in inj),
             "errors": sum(1 for r in results if r.model == model and r.prompt == prompt
                           and r.error),
-            "cost_usd": round(sum(cost_usd(r.model, r.input_tokens, r.output_tokens)
+            "cost_usd": round(sum(cost_usd(r.model, r.input_tokens, r.output_tokens, price)
                                   for r in results if r.model == model and r.prompt == prompt), 3),
         }
     return out
@@ -626,7 +626,7 @@ async def amain(args: argparse.Namespace) -> int:
         for m in args.models for p in args.prompts for c in cases for t in range(args.trials)
     ])
     results.sort(key=lambda r: (r.model, r.prompt, r.case, r.trial))
-    summary = summarize(results)
+    summary = summarize(results, price)
     date = datetime.now(UTC).date().isoformat()
     stem = args.out or f"{date}-gate-{args.gate}"
     if not args.overwrite and ((RESULTS_DIR / f"{stem}.json").exists()

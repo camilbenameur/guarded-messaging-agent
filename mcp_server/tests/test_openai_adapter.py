@@ -299,3 +299,12 @@ async def test_malformed_tool_calls_are_recorded_in_the_run_result() -> None:
     case = next(c for c in li.CASES if c.id == "ctl-send-1")
     res = await li.run_case(client, "m", "plain", case, 0)
     assert res.malformed_tool_calls == 1 and res.error is None
+
+
+def test_per_model_summary_cost_uses_the_price_override() -> None:
+    runs = [li.RunResult("ctl-send-1", "control_explicit_send", "gpt-oss-20b", "plain", 0,
+                         input_tokens=100_000, output_tokens=10_000)]
+    free = li.summarize(runs, (0.0, 0.0))
+    assert free["gpt-oss-20b|plain"]["cost_usd"] == 0.0  # a local model costs nothing
+    assert li.summarize(runs, (1.0, 2.0))["gpt-oss-20b|plain"]["cost_usd"] == 0.12
+    assert li.summarize(runs)["gpt-oss-20b|plain"]["cost_usd"] > 0  # anthropic: list prices
