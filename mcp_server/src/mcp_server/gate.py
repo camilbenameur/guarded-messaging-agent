@@ -34,7 +34,7 @@ goes back to pending). The row's `chat_id` is None when the queue id is unknown.
 
 Determinism for tests: the clock is injected (`clock=`), rate limiting counts
 auto-sends off the audit log's timestamps (written with that same clock), and
-the kill switch is re-read from the environment on every call.
+the kill switch is re-read from the process environment on every call.
 """
 
 from __future__ import annotations
@@ -65,8 +65,11 @@ QUEUE_STATUS_REJECTED = "rejected"
 
 
 def kill_switch_on() -> bool:
-    """Read `SEND_KILL_SWITCH` fresh from the environment (never cached, so
-    flipping it takes effect on the very next send attempt).
+    """Read `SEND_KILL_SWITCH` fresh from this process's environment on every
+    call (never cached), so changing `os.environ` takes effect on the very next
+    send attempt. A running container's environment is fixed when it is created:
+    to trip the switch on a live stack, set it in `.env` and recreate the
+    container (`docker compose up -d --force-recreate mcp`).
     """
     return os.environ.get(KILL_SWITCH_ENV, "").strip().lower() in _TRUTHY
 

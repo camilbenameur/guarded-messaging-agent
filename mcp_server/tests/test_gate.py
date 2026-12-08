@@ -291,3 +291,49 @@ def test_approve_and_reject_record_who_acted(gate: SendGate, store: Store) -> No
     audit = {r["action"]: r["approved_by"] for r in store.list_audit(chat_id="chat-1")}
     assert audit["send"] == "alice"
     assert audit["send_rejected"] == "carol"
+
+
+# -- "first contact" means no stored message at all ----------------------------------
+
+
+def _first_contact_policy() -> dict[str, Any]:
+    return {
+        "mode": "auto",
+        "auto_reply": {"enabled": True, "never_when": {"first_message_from_contact": True}},
+    }
+
+
+def test_first_contact_rule_blocks_a_chat_with_no_stored_message(
+    gate: SendGate, store: Store, bridge: FakeBridge
+) -> None:
+    store.set_policy("stranger", _first_contact_policy())
+    result = gate.request_send("stranger", "hello, who is this?")
+    assert result.status == "queued" and "first contact" in result.reason
+    assert bridge.outbox == []
+
+
+def test_first_contact_rule_does_not_fire_once_the_strangers_own_message_is_stored(
+    gate: SendGate, store: Store, bridge: FakeBridge
+) -> None:
+    # Documented limit (README, SECURITY): the stranger's inbound message is
+    # itself history, so replying to someone who wrote first is not "first
+    # contact". An allowlist (allow_when.sender_in) is what covers that case.
+    store.set_policy("stranger", _first_contact_policy())
+    store.upsert_message(
+        Message(
+            id="s-1",
+            chat_id="stranger",
+            sender_id="stranger",
+            ts=BASE_TS,
+            direction="in",
+            modality="text",
+            content_text="hi, it's me",
+            processed=1,
+        )
+    )
+    assert gate.request_send("stranger", "hello back").status == "sent"
+
+    policy = _first_contact_policy()
+    policy["auto_reply"]["allow_when"] = {"sender_in": ["chat-1"]}
+    store.set_policy("stranger", policy)
+    assert gate.request_send("stranger", "hello again").status == "queued"
