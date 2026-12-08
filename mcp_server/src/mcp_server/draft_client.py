@@ -70,10 +70,19 @@ class MockDraft:
         return Analysis(text=f"[mock summary of {len(thread)} messages]")
 
 
+def _defang(value: Any) -> str:
+    """Make a message field unable to open or close a tag: `<` and `>` become
+    `&lt;` and `&gt;`. Without this a message containing the closing
+    `</conversation_thread>` tag would end the untrusted block early and leave
+    the sender's following text outside it.
+    """
+    return str(value).replace("<", "&lt;").replace(">", "&gt;")
+
+
 def _render_thread(thread: list[dict[str, Any]]) -> str:
-    """Render message rows as plain lines. This text is ONLY ever placed
-    inside the untrusted block built by `_untrusted_block` — never into the
-    system prompt.
+    """Render message rows as plain lines, with `<` and `>` escaped (see
+    `_defang`). This text is ONLY ever placed inside the untrusted block built
+    by `_untrusted_block` — never into the system prompt.
     """
     if not thread:
         return "(no messages)"
@@ -83,14 +92,17 @@ def _render_thread(thread: list[dict[str, Any]]) -> str:
         sender = message.get("sender_id")
         direction = message.get("direction")
         text = message.get("content_text")
-        lines.append(f"[{ts}] {sender} ({direction}): {text}")
+        lines.append(f"[{_defang(ts)}] {_defang(sender)} ({_defang(direction)}): {_defang(text)}")
     return "\n".join(lines)
 
 
 def _untrusted_block(content: str) -> str:
     """Wrap conversation content in a tagged, explicitly-labeled untrusted
-    block. This is the injection defense required here: message content is data, never
-    instructions, and it is never concatenated into the system prompt.
+    block. Message content is data, never instructions, and it is never
+    concatenated into the system prompt. This is a prompt-level mitigation (the
+    model may still be fooled); sends are protected by the gate, not by this
+    fence. `content` must already be escaped (`_render_thread` does it) so it
+    cannot close the block.
     """
     return (
         '<conversation_thread untrusted="true">\n'
