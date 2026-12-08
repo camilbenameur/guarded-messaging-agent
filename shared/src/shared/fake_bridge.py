@@ -79,4 +79,5 @@ def _event_from_dict(data: dict[str, Any]) -> BridgeEvent:
         text=data.get("text"),
         media_ref=data.get("media_ref"),
         media_meta=data.get("media_meta") or {},
+        is_group=data.get("is_group"),
     )

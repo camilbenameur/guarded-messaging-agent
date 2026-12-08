@@ -121,7 +121,9 @@ def _msg_ts(msg: Any) -> int:
     return int(msg.date.timestamp())
 
 
-def message_to_event(msg: Any, chat_id: str, max_caption: int = 4000) -> BridgeEvent | None:
+def message_to_event(
+    msg: Any, chat_id: str, max_caption: int = 4000, is_group: bool | None = None
+) -> BridgeEvent | None:
     """Map one Telethon message to a `BridgeEvent`, or None to skip it."""
     if getattr(msg, "action", None) is not None:  # service message (join, pin...)
         return None
@@ -171,6 +173,7 @@ def message_to_event(msg: Any, chat_id: str, max_caption: int = 4000) -> BridgeE
             text=text,
             media_ref=None,
             media_meta={},
+            is_group=is_group,
         )
     else:
         return None  # poll, location, contact, empty...
@@ -184,6 +187,7 @@ def message_to_event(msg: Any, chat_id: str, max_caption: int = 4000) -> BridgeE
         text=None,
         media_ref=ref,
         media_meta=m,
+        is_group=is_group,
     )
 
 
@@ -385,6 +389,7 @@ class TelethonBridge:
             if dialog.date is not None and int(dialog.date.timestamp()) < since:
                 continue
             chat_id = str(dialog.id)
+            is_group = bool(getattr(dialog, "is_group", False))
 
             async def fetch(entity=dialog.entity) -> list[Any]:
                 return [
@@ -401,7 +406,7 @@ class TelethonBridge:
                 last_seen = key
                 if cursor is not None and key <= cursor:
                     continue
-                ev = message_to_event(msg, chat_id)
+                ev = message_to_event(msg, chat_id, is_group=is_group)
                 if ev is not None:
                     collected.append((key, ev))
             if len(msgs) >= self.per_chat_limit and last_seen is not None:

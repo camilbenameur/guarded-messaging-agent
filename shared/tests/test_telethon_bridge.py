@@ -100,6 +100,12 @@ def test_event_mapping_text_voice_photo():
     )
     assert text.media_ref is None and text.media_meta == {}
     assert grp.chat_id == "-1001" and grp.sender_id == "7"
+    assert (text.is_group, grp.is_group, voice.is_group, photo.is_group) == (
+        False,
+        True,
+        False,
+        False,
+    )
 
     assert voice.modality == "audio" and voice.text is None
     assert voice.media_ref == "42.2"

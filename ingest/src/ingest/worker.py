@@ -160,7 +160,7 @@ class Worker:
             time.sleep(interval)
 
     def _ingest_event(self, event: BridgeEvent) -> None:
-        self.store.upsert_chat(event.chat_id)
+        self.store.upsert_chat(event.chat_id, is_group=event.is_group)
         media_meta = event.media_meta or None
 
         if event.modality == "text":

@@ -2,6 +2,7 @@
   {
     "id": "evt-001",
     "chat_id": "chat_alice",
+    "is_group": false,
     "sender_id": "alice",
     "ts": 1751871600,
     "direction": "in",
@@ -13,6 +14,7 @@
   {
     "id": "evt-002",
     "chat_id": "chat_alice",
+    "is_group": false,
     "sender_id": "alice",
     "ts": 1751871720,
     "direction": "in",
@@ -24,6 +26,7 @@
   {
     "id": "evt-003",
     "chat_id": "chat_alice",
+    "is_group": false,
     "sender_id": "me",
     "ts": 1751871840,
     "direction": "out",
@@ -35,6 +38,7 @@
   {
     "id": "evt-004",
     "chat_id": "chat_alice",
+    "is_group": false,
     "sender_id": "alice",
     "ts": 1751875200,
     "direction": "in",
@@ -46,6 +50,7 @@
   {
     "id": "evt-005",
     "chat_id": "chat_alice",
+    "is_group": false,
     "sender_id": "alice",
     "ts": 1751875260,
     "direction": "in",
@@ -57,6 +62,7 @@
   {
     "id": "evt-006",
     "chat_id": "chat_bob",
+    "is_group": false,
     "sender_id": "bob",
     "ts": 1751878800,
     "direction": "in",
@@ -68,6 +74,7 @@
   {
     "id": "evt-007",
     "chat_id": "chat_bob",
+    "is_group": false,
     "sender_id": "bob",
     "ts": 1751878860,
     "direction": "in",
@@ -79,6 +86,7 @@
   {
     "id": "evt-008",
     "chat_id": "chat_bob",
+    "is_group": false,
     "sender_id": "me",
     "ts": 1751878920,
     "direction": "out",
@@ -90,6 +98,7 @@
   {
     "id": "evt-009",
     "chat_id": "chat_bob",
+    "is_group": false,
     "sender_id": "bob",
     "ts": 1751882400,
     "direction": "in",
@@ -101,6 +110,7 @@
   {
     "id": "evt-010",
     "chat_id": "chat_team_ops",
+    "is_group": true,
     "sender_id": "carol",
     "ts": 1751886000,
     "direction": "in",
@@ -112,6 +122,7 @@
   {
     "id": "evt-011",
     "chat_id": "chat_team_ops",
+    "is_group": true,
     "sender_id": "dave",
     "ts": 1751886060,
     "direction": "in",
@@ -123,6 +134,7 @@
   {
     "id": "evt-012",
     "chat_id": "chat_team_ops",
+    "is_group": true,
     "sender_id": "eve",
     "ts": 1751886120,
     "direction": "in",
@@ -134,6 +146,7 @@
   {
     "id": "evt-013",
     "chat_id": "chat_team_ops",
+    "is_group": true,
     "sender_id": "me",
     "ts": 1751886180,
     "direction": "out",

@@ -145,6 +145,65 @@ def test_chat_upsert_for_every_chat_in_scenario(
     assert chat_ids == {"chat_alice", "chat_bob", "chat_team_ops"}
 
 
+def test_group_flag_is_carried_from_the_bridge_to_the_chat_row(
+    bridge: FakeBridge, store: Store, media_dir: Path
+) -> None:
+    # The send gate's `never_when.is_group` rule reads this flag from the chat
+    # row; before it was carried, no ingested chat was ever marked as a group.
+    _worker(bridge, store, media_dir).run_once()
+
+    flags = {c["chat_id"]: c["is_group"] for c in store.list_chats()}
+    assert flags == {"chat_alice": False, "chat_bob": False, "chat_team_ops": True}
+
+
+def test_group_rule_fires_on_a_chat_ingested_by_the_real_pipeline(
+    bridge: FakeBridge, store: Store, media_dir: Path
+) -> None:
+    # End to end: events -> Worker -> chat row -> SendGate. The auto policy has
+    # never_when.is_group and nothing else that could queue this text, so a queue
+    # decision can only come from the group flag the worker stored.
+    gate_mod = pytest.importorskip("mcp_server.gate")
+    _worker(bridge, store, media_dir).run_once()
+    auto = {
+        "mode": "auto",
+        "auto_reply": {"enabled": True, "never_when": {"is_group": True}},
+    }
+    store.set_policy("chat_team_ops", auto)
+    store.set_policy("chat_bob", auto)
+    gate = gate_mod.SendGate(store, bridge=bridge)
+
+    group = gate.request_send("chat_team_ops", "ok, see you then")
+    direct = gate.request_send("chat_bob", "ok, see you then")
+
+    assert group.status == "queued" and "group chat" in group.reason
+    assert direct.status == "sent"
+    assert [m["chat_id"] for m in bridge.outbox] == ["chat_bob"]
+
+
+def test_unknown_group_flag_does_not_overwrite_a_known_one(
+    tmp_path: Path, store: Store, media_dir: Path
+) -> None:
+    store.upsert_chat("chat_x", is_group=True)
+    scenario = [
+        {
+            "id": "evt-flag-1",
+            "chat_id": "chat_x",
+            "sender_id": "x",
+            "ts": 1_700_000_000,
+            "direction": "in",
+            "modality": "text",
+            "text": "hello",
+            "media_ref": None,
+            "media_meta": {},
+        },
+    ]
+    path = tmp_path / "scenario.json"
+    path.write_text(json.dumps(scenario), encoding="utf-8")
+    _worker(FakeBridge(path), store, media_dir).run_once()
+
+    assert store.get_chat("chat_x")["is_group"] is True  # type: ignore[index]
+
+
 def test_doc_and_video_routing(tmp_path: Path, store: Store) -> None:
     scenario = [
         {
