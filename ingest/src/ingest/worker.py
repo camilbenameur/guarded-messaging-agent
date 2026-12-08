@@ -114,7 +114,7 @@ class Worker:
         self.stt = stt
         self.vision = vision
         self.media_dir = Path(media_dir)
-        self.media_dir.mkdir(parents=True, exist_ok=True)
+        self.media_dir.mkdir(mode=0o700, parents=True, exist_ok=True)  # other people's media
         # Cost guard: explicit param
         # wins over `MAX_CAPTION_IMAGES` env (mirrors `WhisperSTT`'s
         # `model_name` override pattern) -- `None` here means "read the env",
@@ -215,7 +215,9 @@ class Worker:
             return None
         data = self.bridge.download_media(event.media_ref)
         path = self.media_dir / event.id
-        path.write_bytes(data)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
         return path
 
     # -- derivation pass --------------------------------------------------------

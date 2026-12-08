@@ -19,6 +19,7 @@ this MVP's write volume.
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 import threading
@@ -145,7 +146,14 @@ class Store:
 
     def __init__(self, db_path: str | Path = DEFAULT_DB_PATH) -> None:
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        # The database holds the full chat history and every audit payload:
+        # private to the owner. A directory this call creates is 0700, and the
+        # file is created 0600 *before* SQLite opens it, so the -wal and -shm
+        # files SQLite derives from it are 0600 too. An existing directory or
+        # file keeps the mode its owner gave it.
+        self.db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not self.db_path.exists():
+            os.close(os.open(self.db_path, os.O_CREAT | os.O_WRONLY, 0o600))
         self._lock = threading.Lock()
         #: Serializes the gate's rate-limit check + send + audit for auto
         #: sends within this process (see `SendGate.request_send`). Separate

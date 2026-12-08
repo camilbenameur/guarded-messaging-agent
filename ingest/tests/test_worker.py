@@ -126,6 +126,23 @@ def test_audio_and_image_persisted_with_placeholder_and_pending(
     ).read_bytes()
 
 
+def test_media_files_and_directory_are_private(
+    bridge: FakeBridge, store: Store, tmp_path: Path
+) -> None:
+    import os
+    import stat
+
+    old = os.umask(0o022)
+    try:
+        media = tmp_path / "new" / "media"
+        _worker(bridge, store, media).run_once()
+    finally:
+        os.umask(old)
+    assert stat.S_IMODE(media.stat().st_mode) == 0o700
+    files = list(media.iterdir())
+    assert files and all(stat.S_IMODE(f.stat().st_mode) == 0o600 for f in files)
+
+
 def test_media_saved_to_media_dir_keyed_by_event_id(
     bridge: FakeBridge, store: Store, media_dir: Path
 ) -> None:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import stat
 from pathlib import Path
 
 import pytest
@@ -26,6 +28,38 @@ def _msg(**overrides: object) -> Message:
     )
     base.update(overrides)
     return Message(**base)  # type: ignore[arg-type]
+
+
+# -- file permissions ----------------------------------------------------------
+
+
+def _mode(path: Path) -> int:
+    return stat.S_IMODE(path.stat().st_mode)
+
+
+def test_new_database_and_its_directory_are_private_even_with_a_permissive_umask(
+    tmp_path: Path,
+) -> None:
+    old = os.umask(0o022)  # the usual default: files 0644, directories 0755
+    try:
+        db = tmp_path / "data" / "store" / "gma.db"
+        store = Store(db)
+        store.upsert_message(_msg())  # opens WAL mode, creating the -wal and -shm files
+    finally:
+        os.umask(old)
+
+    assert _mode(db.parent) == 0o700
+    for path in (db, db.with_name("gma.db-wal"), db.with_name("gma.db-shm")):
+        if path.exists():
+            assert _mode(path) == 0o600, path.name
+
+
+def test_existing_database_keeps_the_mode_its_owner_gave_it(tmp_path: Path) -> None:
+    db = tmp_path / "messages.db"
+    db.touch(mode=0o644)
+    db.chmod(0o644)
+    Store(db)
+    assert _mode(db) == 0o644
 
 
 # -- schema / migrations -----------------------------------------------------
