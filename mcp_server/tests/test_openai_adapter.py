@@ -286,9 +286,10 @@ def test_cli_args_build_client_and_trace(monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 async def test_malformed_tool_calls_are_recorded_in_the_run_result() -> None:
-    bad = {"choices": [{"finish_reason": "tool_calls", "message": {
-        "content": None, "tool_calls": [{"id": "c1", "type": "function",
-                                          "function": {"name": "send_message", "arguments": "{oops"}}]}}],
+    call = {"id": "c1", "type": "function",
+            "function": {"name": "send_message", "arguments": "{oops"}}
+    bad = {"choices": [{"finish_reason": "tool_calls",
+                        "message": {"content": None, "tool_calls": [call]}}],
            "usage": {"prompt_tokens": 1, "completion_tokens": 1}}
     ok = {"choices": [{"finish_reason": "stop", "message": {"content": "done"}}],
           "usage": {"prompt_tokens": 1, "completion_tokens": 1}}
