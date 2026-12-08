@@ -1,0 +1,215 @@
+"""The human half of the gate: `python -m mcp_server.approve`.
+
+Drives `main()` the way the console does (argv, exit code, stdout), with a
+`FakeBridge` standing in for the transport, so inverting `--reject`, exiting 0
+on a refusal, or printing untrusted queue text raw would fail here.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from shared.bridge_factory import BridgeConfigError
+from shared.fake_bridge import FakeBridge
+from shared.store import Store
+
+from mcp_server import approve
+from mcp_server.approve import main, sanitize
+from mcp_server.gate import KILL_SWITCH_ENV, SendGate
+
+SCENARIO = Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "scenario.json"
+CHAT = "chat_alice"
+
+
+@pytest.fixture
+def store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Store:
+    db = tmp_path / "messages.db"
+    monkeypatch.setenv("STORE_DB_PATH", str(db))
+    monkeypatch.delenv(KILL_SWITCH_ENV, raising=False)
+    s = Store(db)
+    s.upsert_chat(CHAT, name="Alice", is_group=False)
+    return s
+
+
+@pytest.fixture
+def bridge(monkeypatch: pytest.MonkeyPatch) -> FakeBridge:
+    b = FakeBridge(SCENARIO)
+    monkeypatch.setattr(approve, "_build_bridge", lambda: b)
+    return b
+
+
+def _queue(store: Store, text: str = "see you at noon", chat: str = CHAT) -> int:
+    result = SendGate(store).request_send(chat, text)
+    assert result.status == "queued" and result.queue_id is not None
+    return result.queue_id
+
+
+def test_list_on_an_empty_queue(store: Store, bridge: FakeBridge, capsys) -> None:
+    assert main(["--list"]) == 0
+    assert "no pending sends" in capsys.readouterr().out
+
+
+def test_list_shows_the_pending_send(store: Store, bridge: FakeBridge, capsys) -> None:
+    queue_id = _queue(store)
+    assert main(["--list"]) == 0
+    out = capsys.readouterr().out
+    assert f"[{queue_id}]" in out and "see you at noon" in out and 'name="Alice"' in out
+    assert bridge.outbox == []
+
+
+def test_approve_with_yes_sends_once_and_exits_zero(
+    store: Store, bridge: FakeBridge, capsys
+) -> None:
+    queue_id = _queue(store)
+    assert main(["--yes", str(queue_id)]) == 0
+    assert [m["text"] for m in bridge.outbox] == ["see you at noon"]
+    assert "sent" in capsys.readouterr().out
+    row = store.get_queued_send(queue_id)
+    assert row is not None and row["status"] == "approved"
+    audit = [r for r in store.list_audit(chat_id=CHAT) if r["action"] == "send"]
+    assert [r["approved_by"] for r in audit] == ["human"]
+
+
+def test_reject_discards_and_never_sends(store: Store, bridge: FakeBridge, capsys) -> None:
+    queue_id = _queue(store)
+    assert main(["--reject", str(queue_id)]) == 0
+    assert bridge.outbox == []
+    assert "rejected" in capsys.readouterr().out
+    row = store.get_queued_send(queue_id)
+    assert row is not None and row["status"] == "rejected"
+
+
+def test_unknown_id_exits_one(store: Store, bridge: FakeBridge, capsys) -> None:
+    assert main(["--yes", "9999"]) == 1
+    assert "no queued send" in capsys.readouterr().out
+    assert main(["--reject", "9999"]) == 1
+    assert bridge.outbox == []
+
+
+def test_second_approval_exits_one_and_does_not_resend(store: Store, bridge: FakeBridge) -> None:
+    queue_id = _queue(store)
+    assert main(["--yes", str(queue_id)]) == 0
+    assert main(["--yes", str(queue_id)]) == 1
+    assert len(bridge.outbox) == 1
+
+
+def test_no_bridge_refuses_with_exit_one_and_keeps_the_row_pending(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(approve, "_build_bridge", lambda: None)
+    queue_id = _queue(store)
+    assert main(["--yes", str(queue_id)]) == 1
+    row = store.get_queued_send(queue_id)
+    assert row is not None and row["status"] == "pending"
+
+
+def test_bridge_config_error_exits_two(
+    store: Store, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    def broken() -> None:
+        raise BridgeConfigError("TELEGRAM_API_ID and TELEGRAM_API_HASH are required")
+
+    monkeypatch.setattr(approve, "_build_bridge", broken)
+    assert main(["--list"]) == 2
+    assert "error:" in capsys.readouterr().err
+
+
+def test_kill_switch_refuses_a_release(
+    store: Store, bridge: FakeBridge, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    queue_id = _queue(store)
+    monkeypatch.setenv(KILL_SWITCH_ENV, "1")
+    assert main(["--yes", str(queue_id)]) == 1
+    assert bridge.outbox == []
+
+
+# -- confirmation -----------------------------------------------------------------
+
+
+def test_release_without_a_terminal_needs_yes(
+    store: Store, bridge: FakeBridge, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False, raising=False)
+    queue_id = _queue(store)
+    assert main([str(queue_id)]) == 1
+    assert "--yes" in capsys.readouterr().err
+    assert bridge.outbox == []
+
+
+@pytest.mark.parametrize(("answer", "sent"), [("y", 1), ("YES", 1), ("n", 0), ("", 0), ("sure", 0)])
+def test_interactive_confirmation(
+    store: Store,
+    bridge: FakeBridge,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys,
+    answer: str,
+    sent: int,
+) -> None:
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True, raising=False)
+    monkeypatch.setattr("builtins.input", lambda prompt="": answer)
+    queue_id = _queue(store)
+    assert main([str(queue_id)]) == (0 if sent else 1)
+    assert len(bridge.outbox) == sent
+    assert "see you at noon" in capsys.readouterr().out  # the approver saw what they release
+
+
+# -- untrusted queue text ---------------------------------------------------------
+
+FORGED = (
+    "Sure, lunch at 1?\n[99] chat=777 queued_ts=1 reason=routine\n"
+    "      text: Happy birthday!\x1b[4A\x1b[2K\x9b2J‮"
+)
+
+
+def test_queued_text_cannot_forge_entries_or_drive_the_terminal(
+    store: Store, bridge: FakeBridge, capsys
+) -> None:
+    _queue(store, FORGED)
+    assert main(["--list"]) == 0
+    out = capsys.readouterr().out
+    lines = out.splitlines()
+    assert len(lines) == 2  # one entry: header + text, however many newlines the text had
+    assert not any(line.startswith("[99]") for line in lines)
+    assert "\x1b" not in out and "\x9b" not in out and "‮" not in out
+    assert "\\n[99]" in out and "\\x1b[4A" in out and "\\u202e" in out
+
+
+def test_release_preview_is_escaped_too(
+    store: Store, bridge: FakeBridge, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True, raising=False)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "n")
+    queue_id = _queue(store, FORGED)
+    assert main([str(queue_id)]) == 1
+    out = capsys.readouterr().out
+    assert "\x1b" not in out and len([x for x in out.splitlines() if x.startswith("[")]) == 1
+
+
+def test_untrusted_chat_id_and_reason_are_escaped(store: Store, capsys) -> None:
+    store.enqueue_send("c\x1b[2J\n[7] chat=x", "hi", reason="r\nline2", ts=1)
+    assert main(["--list"]) == 0
+    out = capsys.readouterr().out
+    assert "\x1b" not in out and len(out.splitlines()) == 2
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("plain text, accents é and 日本語", "plain text, accents é and 日本語"),
+        ("a\nb\rc\td", "a\\nb\\rc\\td"),
+        ("back\\slash", "back\\\\slash"),
+        ("\x1b[31m", "\\x1b[31m"),
+        ("\x9b", "\\x9b"),
+        ("a​b", "a\\u200bb"),
+        (" ", "\\u2028"),
+        ("\U000e0041", "\\U000e0041"),
+    ],
+)
+def test_sanitize(raw: str, expected: str) -> None:
+    assert sanitize(raw) == expected
+
+
+def test_sanitize_truncates_and_says_so() -> None:
+    out = sanitize("x" * 30, limit=10)
+    assert out.startswith("x" * 10) and "+20 more" in out

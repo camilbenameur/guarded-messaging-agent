@@ -244,7 +244,7 @@ Optional. Everything above works without it. This reads **your own account's** c
    python -m shared.telegram_login            # offline check afterwards: --status
    ```
    If the code never arrives, see [Limits](#limits) (QR login).
-4. Start the stack: `docker compose up -d --build`. The worker (`python -m ingest`) polls every `INGEST_INTERVAL` seconds (default 30); the first poll looks back `TELEGRAM_BACKFILL_DAYS` (default 7). Queued sends are released with `python -m mcp_server.approve <id>` (with the same `.env`, or via `docker compose exec mcp python -m mcp_server.approve --list`).
+4. Start the stack: `docker compose up -d --build`. The worker (`python -m ingest`) polls every `INGEST_INTERVAL` seconds (default 30); the first poll looks back `TELEGRAM_BACKFILL_DAYS` (default 7). Queued sends are released with `python -m mcp_server.approve <id>` (with the same `.env`, or via `docker compose exec mcp python -m mcp_server.approve --list`). The console prints the chat and the full text, escaped (queued text comes from a model or from other people, so control characters and newlines are shown as `\x1b` and `\n`, never interpreted), and asks `[y/N]` before it sends; in a script or without a terminal, pass `--yes`. Use `docker compose exec` with a terminal (not `-T`) to get the question.
 
 The compose file mounts `./data/telegram` read-write into both containers (Telethon updates the session file, and the MCP server needs it to send after approval). Chat ids in the store are Telegram peer ids (users and groups by id, supergroups as `-100...`); policies and allowlists are keyed on them. Broadcast channels are skipped unless `TELEGRAM_INCLUDE_CHANNELS=1`. Use a throwaway or low-stakes account first.
 

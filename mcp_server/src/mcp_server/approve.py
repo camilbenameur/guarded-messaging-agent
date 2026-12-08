@@ -3,8 +3,15 @@
 Usage (inside the `mcp` container, or any env with the packages installed):
 
     python -m mcp_server.approve --list          # show pending queued sends
-    python -m mcp_server.approve <id>            # release one send through the bridge
+    python -m mcp_server.approve <id>            # show the send, ask, then release it
+    python -m mcp_server.approve --yes <id>      # release without the question (scripts)
     python -m mcp_server.approve --reject <id>   # discard one send (nothing is sent)
+
+Everything shown comes from a model or from other people's messages, so it is
+untrusted: control characters, escape sequences and newlines are printed
+escaped (`\n`, `\x1b`), so a queued text cannot forge a second queue entry or
+rewrite the terminal. Releasing a send prints the full escaped text and the
+chat first and asks for confirmation; without a terminal it needs `--yes`.
 
 The store comes from `STORE_DB_PATH` (default `/store/messages.db`). The
 bridge comes from `BRIDGE` (`telegram`, or `fake` with `BRIDGE_SCENARIO` for
@@ -27,6 +34,51 @@ from shared.store import DEFAULT_DB_PATH, Store
 from mcp_server.gate import SendGate
 
 
+def sanitize(value: object, limit: int | None = None) -> str:
+    """Printable, single-line, unambiguous form of untrusted text: backslash,
+    newline, tab, carriage return and every non-printable character (C0/C1
+    controls such as ESC and CSI, bidi and zero-width format characters,
+    line separators) are escaped. `limit` truncates, and says how much was cut.
+    """
+    text = str(value)
+    cut = 0
+    if limit is not None and len(text) > limit:
+        text, cut = text[:limit], len(text) - limit
+    out: list[str] = []
+    for ch in text:
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ch == " " or ch.isprintable():
+            out.append(ch)
+        else:
+            code = ord(ch)
+            if code < 0x100:
+                out.append(f"\\x{code:02x}")
+            elif code < 0x10000:
+                out.append(f"\\u{code:04x}")
+            else:
+                out.append(f"\\U{code:08x}")
+    if cut:
+        out.append(f" ...[+{cut} more characters]")
+    return "".join(out)
+
+
+def _describe(store: Store, row: dict, text_limit: int) -> list[str]:
+    chat = store.get_chat(row["chat_id"])
+    name = f' name="{sanitize(chat["name"], 80)}"' if chat and chat.get("name") else ""
+    return [
+        f'[{int(row["id"])}] chat="{sanitize(row["chat_id"], 80)}"{name} '
+        f'queued_ts={int(row["created_ts"])} reason="{sanitize(row["reason"], 300)}"',
+        f'      text: "{sanitize(row["text"], text_limit)}"',
+    ]
+
+
 def _build_bridge():
     """The bridge selected by `BRIDGE` (`fake` + `BRIDGE_SCENARIO` for demos,
     `telegram` for the real transport); None when neither is configured, in
@@ -45,6 +97,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--reject", action="store_true", help="reject the queued send instead of releasing it"
     )
+    parser.add_argument(
+        "--yes",
+        action="store_true",
+        help="release without asking for confirmation (required when stdin is not a terminal)",
+    )
     args = parser.parse_args(argv)
 
     store = Store(os.environ.get("STORE_DB_PATH", DEFAULT_DB_PATH))
@@ -61,12 +118,22 @@ def main(argv: list[str] | None = None) -> int:
             print("send queue: no pending sends")
             return 0
         for row in pending:
-            print(
-                f"[{row['id']}] chat={row['chat_id']} queued_ts={row['created_ts']} "
-                f"reason={row['reason']}"
-            )
-            print(f"      text: {row['text']}")
+            print("\n".join(_describe(store, row, text_limit=300)))
         return 0
+
+    if not args.reject and not args.yes:
+        row = store.get_queued_send(args.queue_id)
+        if row is not None and row["status"] == "pending":
+            print("\n".join(_describe(store, row, text_limit=4000)))
+            if not sys.stdin.isatty():
+                print(
+                    "error: not a terminal; pass --yes to release without confirmation",
+                    file=sys.stderr,
+                )
+                return 1
+            if input("Send this message now? [y/N] ").strip().lower() not in ("y", "yes"):
+                print("aborted: nothing was sent")
+                return 1
 
     result = gate.reject(args.queue_id) if args.reject else gate.approve(args.queue_id)
     suffix = f" (message_id={result.message_id})" if result.message_id else ""
