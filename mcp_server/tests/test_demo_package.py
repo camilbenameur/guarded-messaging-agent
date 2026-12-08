@@ -27,8 +27,15 @@ pytestmark = pytest.mark.skipif(
 )
 
 # Importable name of each root dependency that a bundled test may use.
-_IMPORT_NAMES = {"mcp": "mcp", "anthropic": "anthropic", "starlette": "starlette",
-                 "uvicorn": "uvicorn", "pytest": "pytest", "anyio": "anyio", "httpx": "httpx"}
+_IMPORT_NAMES = {
+    "mcp": "mcp",
+    "anthropic": "anthropic",
+    "starlette": "starlette",
+    "uvicorn": "uvicorn",
+    "pytest": "pytest",
+    "anyio": "anyio",
+    "httpx": "httpx",
+}
 
 
 def _config() -> dict:
@@ -52,9 +59,15 @@ def test_root_dependencies_are_the_ones_the_import_check_assumes() -> None:
 
 
 def test_bundled_test_files_import_only_what_the_wheel_provides() -> None:
-    allowed = set(sys.stdlib_module_names) | set(_IMPORT_NAMES.values()) | {
-        "shared", "mcp_server", "__future__",
-    }
+    allowed = (
+        set(sys.stdlib_module_names)
+        | set(_IMPORT_NAMES.values())
+        | {
+            "shared",
+            "mcp_server",
+            "__future__",
+        }
+    )
     files = _bundled_test_files()
     assert any(f.name == "test_redteam.py" for f in files)
     for path in files:

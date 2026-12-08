@@ -13,7 +13,7 @@ import pytest
 from shared.fake_bridge import FakeBridge
 from shared.store import Message, Store
 
-from mcp_server.gate import SendGate
+from mcp_server.gate import KILL_SWITCH_ENV, SendGate
 
 FIXTURES_DIR = Path(__file__).resolve().parents[2] / "tests" / "fixtures"
 SCENARIO_PATH = FIXTURES_DIR / "scenario.json"
@@ -73,9 +73,7 @@ def test_queue_then_approve_reaches_bridge_once(gate: SendGate, bridge: FakeBrid
     assert gate.list_pending() == []
 
 
-def test_reject_discards_without_sending(
-    gate: SendGate, store: Store, bridge: FakeBridge
-) -> None:
+def test_reject_discards_without_sending(gate: SendGate, store: Store, bridge: FakeBridge) -> None:
     queued = gate.request_send("chat-1", "never mind")
     assert queued.queue_id is not None
 
@@ -149,3 +147,147 @@ def test_non_dict_policy_is_denied_and_audited(
     assert "malformed policy" in result.reason
     assert bridge.outbox == []
     assert [r["action"] for r in store.list_audit(chat_id="chat-1")] == ["send_denied"]
+
+
+# -- every decision writes exactly one audit row ------------------------------------
+
+
+class _FailingBridge:
+    def send_text(self, chat_id: str, text: str) -> str:
+        raise ConnectionError("offline")
+
+
+def _queued(gate: SendGate) -> int:
+    result = gate.request_send("chat-1", "hello there")
+    assert result.queue_id is not None
+    return result.queue_id
+
+
+# Each case prepares its state, then returns (audit action it must write, the
+# one call that is measured, the status that call must return).
+
+
+def _queued_request(gate, store, monkeypatch):
+    return "send_queued", lambda: gate.request_send("chat-1", "x"), "queued"
+
+
+def _auto_sent(gate, store, monkeypatch):
+    store.set_policy("chat-1", auto_policy())
+    return "send", lambda: gate.request_send("chat-1", "ok"), "sent"
+
+
+def _kill_switch(gate, store, monkeypatch):
+    monkeypatch.setenv(KILL_SWITCH_ENV, "1")
+    return "send_denied", lambda: gate.request_send("chat-1", "x"), "denied"
+
+
+def _release(gate, store, monkeypatch):
+    queue_id = _queued(gate)
+    return "send", lambda: gate.approve(queue_id), "sent"
+
+
+def _release_under_kill_switch(gate, store, monkeypatch):
+    queue_id = _queued(gate)
+    monkeypatch.setenv(KILL_SWITCH_ENV, "1")
+    return "send_denied", lambda: gate.approve(queue_id), "denied"
+
+
+def _release_unknown(gate, store, monkeypatch):
+    return "approve_denied", lambda: gate.approve(9999), "denied"
+
+
+def _release_twice(gate, store, monkeypatch):
+    queue_id = _queued(gate)
+    gate.approve(queue_id)
+    return "approve_denied", lambda: gate.approve(queue_id), "denied"
+
+
+def _release_without_bridge(gate, store, monkeypatch):
+    queue_id = _queued(gate)
+    return "approve_denied", lambda: SendGate(store, bridge=None).approve(queue_id), "denied"
+
+
+def _release_bridge_error(gate, store, monkeypatch):
+    queue_id = _queued(gate)
+    broken = SendGate(store, bridge=_FailingBridge())
+    return "send_failed", lambda: broken.approve(queue_id), "denied"
+
+
+def _reject(gate, store, monkeypatch):
+    queue_id = _queued(gate)
+    return "send_rejected", lambda: gate.reject(queue_id), "rejected"
+
+
+def _reject_unknown(gate, store, monkeypatch):
+    return "reject_denied", lambda: gate.reject(9999), "denied"
+
+
+def _reject_twice(gate, store, monkeypatch):
+    queue_id = _queued(gate)
+    gate.reject(queue_id)
+    return "reject_denied", lambda: gate.reject(queue_id), "denied"
+
+
+AUDITED_OUTCOMES = [
+    _queued_request,
+    _auto_sent,
+    _kill_switch,
+    _release,
+    _release_under_kill_switch,
+    _release_unknown,
+    _release_twice,
+    _release_without_bridge,
+    _release_bridge_error,
+    _reject,
+    _reject_unknown,
+    _reject_twice,
+]
+
+
+@pytest.mark.parametrize("case", AUDITED_OUTCOMES, ids=lambda f: f.__name__.lstrip("_"))
+def test_every_gate_outcome_writes_exactly_one_audit_row(
+    gate: SendGate, store: Store, monkeypatch: pytest.MonkeyPatch, case: Any
+) -> None:
+    monkeypatch.delenv(KILL_SWITCH_ENV, raising=False)
+    action, act, status = case(gate, store, monkeypatch)
+    before = len(store.list_audit(limit=1000))
+
+    result = act()
+
+    rows = store.list_audit(limit=1000)
+    assert result.status == status
+    assert len(rows) == before + 1
+    assert rows[0]["action"] == action  # list_audit returns newest first
+
+
+def test_refused_release_audit_row_names_the_row_and_the_reason(
+    gate: SendGate, store: Store
+) -> None:
+    queue_id = _queued(gate)
+    gate.approve(queue_id)
+    gate.approve(queue_id, approved_by="bob")
+    row = next(r for r in store.list_audit(chat_id="chat-1") if r["action"] == "approve_denied")
+    assert row["chat_id"] == "chat-1" and row["approved_by"] is None
+    assert row["payload"]["queue_id"] == queue_id
+    assert row["payload"]["attempted_by"] == "bob"
+    assert "already resolved" in row["payload"]["reason"]
+
+
+def test_failed_release_leaves_the_row_pending_and_is_audited(store: Store) -> None:
+    gate = SendGate(store, bridge=_FailingBridge(), clock=lambda: float(BASE_TS + 1000))
+    queued = gate.request_send("chat-1", "will fail")
+    assert queued.queue_id is not None
+    result = gate.approve(queued.queue_id)
+    assert result.status == "denied" and "ConnectionError" in result.reason
+    row = store.get_queued_send(queued.queue_id)
+    assert row is not None and row["status"] == "pending"
+    failed = [r for r in store.list_audit(chat_id="chat-1") if r["action"] == "send_failed"]
+    assert len(failed) == 1 and "offline" in failed[0]["payload"]["reason"]
+
+
+def test_approve_and_reject_record_who_acted(gate: SendGate, store: Store) -> None:
+    gate.approve(_queued(gate), approved_by="alice")
+    gate.reject(_queued(gate), rejected_by="carol")
+    audit = {r["action"]: r["approved_by"] for r in store.list_audit(chat_id="chat-1")}
+    assert audit["send"] == "alice"
+    assert audit["send_rejected"] == "carol"

@@ -25,8 +25,12 @@ both send it; a bridge error releases the claim. `request_send` holds
 auto sends in one process cannot overshoot `max_auto_per_hour`.
 
 This module is the only place in the codebase allowed to call
-`Bridge.send_text`. Every decision — sent, queued, denied,
-rejected — writes an audit row; nothing happens silently.
+`Bridge.send_text`. Every decision writes exactly one audit row, so nothing
+happens silently: ``send`` (sent), ``send_queued``, ``send_denied`` (kill
+switch, malformed policy), ``send_rejected``, and for a release or rejection
+that did not happen ``approve_denied`` / ``reject_denied`` (unknown id, already
+resolved or claimed, no bridge) and ``send_failed`` (the bridge raised; the row
+goes back to pending). The row's `chat_id` is None when the queue id is unknown.
 
 Determinism for tests: the clock is injected (`clock=`), rate limiting counts
 auto-sends off the audit log's timestamps (written with that same clock), and
@@ -174,11 +178,22 @@ class SendGate:
         now = int(self._clock())
         row = self._store.get_queued_send(queue_id)
         if row is None:
-            return GateResult(status="denied", reason=f"no queued send with id {queue_id}")
+            return self._refuse(
+                "approve_denied",
+                queue_id,
+                None,
+                f"no queued send with id {queue_id}",
+                now,
+                approved_by,
+            )
         if row["status"] != "pending":
-            return GateResult(
-                status="denied",
-                reason=f"queued send {queue_id} already resolved ({row['status']})",
+            return self._refuse(
+                "approve_denied",
+                queue_id,
+                row,
+                f"queued send {queue_id} already resolved ({row['status']})",
+                now,
+                approved_by,
             )
         if kill_switch_on():
             return self._deny(
@@ -189,29 +204,38 @@ class SendGate:
                 queue_id=queue_id,
             )
         if self._bridge is None:
-            return GateResult(
-                status="denied",
-                reason="no bridge configured — cannot release queued sends yet",
-                queue_id=queue_id,
+            return self._refuse(
+                "approve_denied",
+                queue_id,
+                row,
+                "no bridge configured — cannot release queued sends yet",
+                now,
+                approved_by,
             )
 
         # Compare-and-set claim: only one approver can move the row out of
         # `pending`, so only one of them ever reaches the bridge.
         if not self._store.claim_queued_send(queue_id):
-            return GateResult(
-                status="denied",
-                reason=f"queued send {queue_id} already resolved or being sent",
-                queue_id=queue_id,
+            return self._refuse(
+                "approve_denied",
+                queue_id,
+                row,
+                f"queued send {queue_id} already resolved or being sent",
+                now,
+                approved_by,
             )
         try:
             message_id = self._bridge.send_text(row["chat_id"], row["text"])
         except Exception as exc:  # the row goes back to pending; retry later
             self._store.release_queued_send(queue_id)
             logger.warning("gate.bridge_error", extra={"queue_id": queue_id, "error": str(exc)})
-            return GateResult(
-                status="denied",
-                reason=f"bridge failed ({type(exc).__name__}: {exc}); row stays pending",
-                queue_id=queue_id,
+            return self._refuse(
+                "send_failed",
+                queue_id,
+                row,
+                f"bridge failed ({type(exc).__name__}: {exc}); row stays pending",
+                now,
+                approved_by,
             )
         self._store.resolve_queued_send(
             queue_id,
@@ -244,13 +268,24 @@ class SendGate:
         now = int(self._clock())
         row = self._store.get_queued_send(queue_id)
         if row is None:
-            return GateResult(status="denied", reason=f"no queued send with id {queue_id}")
+            return self._refuse(
+                "reject_denied",
+                queue_id,
+                None,
+                f"no queued send with id {queue_id}",
+                now,
+                rejected_by,
+            )
         if not self._store.resolve_queued_send(
             queue_id, QUEUE_STATUS_REJECTED, approved_by=rejected_by, ts=now
         ):
-            return GateResult(
-                status="denied",
-                reason=f"queued send {queue_id} already resolved ({row['status']})",
+            return self._refuse(
+                "reject_denied",
+                queue_id,
+                row,
+                f"queued send {queue_id} already resolved ({row['status']})",
+                now,
+                rejected_by,
             )
         self._store.append_audit(
             "send_rejected",
@@ -301,6 +336,29 @@ class SendGate:
         )
         logger.info("gate.queued", extra={"chat_id": chat_id, "queue_id": queue_id})
         return GateResult(status="queued", reason=reason, queue_id=queue_id)
+
+    def _refuse(
+        self,
+        action: str,
+        queue_id: int,
+        row: dict[str, Any] | None,
+        reason: str,
+        now: int,
+        actor: str,
+    ) -> GateResult:
+        """A release or rejection that did not happen: audit it, return `denied`.
+        The text is left out of the payload (the queue row holds it); `row` is
+        None when the id is unknown.
+        """
+        self._store.append_audit(
+            action,
+            row["chat_id"] if row is not None else None,
+            {"queue_id": queue_id, "reason": reason, "attempted_by": actor},
+            approved_by=None,
+            ts=now,
+        )
+        logger.warning("gate.refused", extra={"queue_id": queue_id, "reason": reason})
+        return GateResult(status="denied", reason=reason, queue_id=queue_id)
 
     def _deny(
         self, chat_id: str, text: str, reason: str, now: int, queue_id: int | None = None
