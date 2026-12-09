@@ -195,14 +195,14 @@ To compare fairly, keep the same cases, prompts, tool schemas, turn limit and ou
 
 ## Eval results
 
-Measured on 2026-12-08 at commit time, Python 3.12.3, Linux, `mcp 1.30.0`, no API key (mocks), with an empty hypothesis example database. Wall times come from a loaded shared machine and vary a lot.
+Measured on 2026-12-09 at commit time, Python 3.12.3, Linux, `mcp 2.3.0`, no API key (mocks), with an empty hypothesis example database. The ingest row does not use `mcp` and was last measured on 2026-12-08. Wall times come from a loaded shared machine and vary a lot.
 
 | Suite | Command | Result |
 |---|---|---|
-| Red-team eval | `cd mcp_server && pytest -q -m redteam` | **15 passed** (the other tests of the suite are deselected), about 10 s |
-| MCP server (incl. shared tests) | `cd mcp_server && pytest -q` | **371 passed, 8 xfailed** (the 8 xfails are the documented content-rule bypasses, strict), about 245 s |
+| Red-team eval | `cd mcp_server && pytest -q -m redteam` | **15 passed** (the other tests of the suite are deselected), about 7 s |
+| MCP server (incl. shared tests) | `cd mcp_server && pytest -q` | **371 passed, 8 xfailed** (the 8 xfails are the documented content-rule bypasses, strict), about 100 s |
 | Ingest (incl. shared tests) | `cd ingest && pytest -q` | **116 passed, 1 skipped**, about 185 s with the Whisper model already cached (the first run downloads it, about 460 MB) |
-| Shared | `cd shared && pytest -q` | **71 passed**, about 13 s |
+| Shared | `cd shared && pytest -q` | **71 passed**, about 9 s |
 | Lint | `ruff check shared ingest mcp_server` | all checks passed (ruff 0.17.6) |
 
 Counted by `pytest --collect-only`, parametrized cases counted one by one: 425 distinct test cases (shared 71, ingest 46, mcp_server 308; the ingest and mcp_server runs also collect the shared ones), of which 15 are the red-team cases. The one skip is a smoke test of a real Claude vision call, which spends money and runs only with `RUN_LIVE=1` and `ANTHROPIC_API_KEY`. STT is not mocked: real OGG/Opus fixtures are transcribed by faster-whisper and compared to their source text; CI sets `REQUIRE_STT=1` so that a model that cannot be downloaded fails the run instead of skipping those tests. The Telegram tests use a fake Telethon client. Exact counts change with every commit; trust the command output over this table.
