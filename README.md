@@ -308,7 +308,7 @@ docs/         demo GIF
 - **No authentication on the MCP server.** `docker-compose.yml` publishes the port on `127.0.0.1` only, and the SDK's DNS-rebinding protection rejects non-local Host headers, but that is not authentication: anyone who can reach the port can read the store. Keep it bound to localhost.
 - **Approval is console-only.** There is no chat-based approval channel.
 - **Confidence values are rough.** The STT confidence is an averaged `exp(avg_logprob)`, not a calibrated probability; caption confidence is self-reported by the model; there is no intent classifier (`intent_in` conditions fail closed). Policy mode values accept French spellings (`manuel`, `assisté`, `auto_validé`) alongside the English ones (`manual`, `assisted`, `auto`); the credential detector also matches a few French keywords.
-- **Dependency pin.** `mcp` is pinned `<2`: MCP SDK 2.x renamed `FastMCP` and this code targets 1.x.
+- **Dependency pin.** `mcp` is pinned `>=2.3,<3`: this code targets the 2.x SDK (`MCPServer`, the renamed `FastMCP`). It does not run on 1.x.
 - **Not a product.** A personal engineering project, built to demonstrate testable safety around an LLM tool surface.
 
 ## Privacy and data
