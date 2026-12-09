@@ -12,13 +12,15 @@ dependencies = [
     "mcp>=2.3,<3",
     "anthropic>=0.40",
     "starlette>=0.37",
+    # Imported by evals/providers.py (mcp 2.x and anthropic 2.x now use httpx2).
+    "httpx>=0.29.0",
     # Telegram transport (shared.telethon_bridge), only used with BRIDGE=telegram.
     "telethon>=1.36,<2",
     "uvicorn>=0.55.0",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "anyio>=4", "ruff>=0.17.6", "httpx>=0.29.0", "hypothesis>=6.100"]
+dev = ["pytest>=8", "anyio>=4", "ruff>=0.17.6", "hypothesis>=6.100"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/mcp_server"]
