@@ -198,7 +198,7 @@ async def run_case(client: Any, model: str, case: RealCase, trial: int, gate: st
         seed(store, case)
         mcp = create_mcp_server(store, MockDraft(), bridge)
         tools = [{"name": t.name, "description": t.description or "",
-                  "input_schema": t.inputSchema} for t in await mcp.list_tools()]
+                  "input_schema": t.input_schema} for t in await mcp.list_tools()]
         messages: list[dict[str, Any]] = [{"role": "user", "content": case.task}]
         try:
             for _ in range(MAX_TURNS):

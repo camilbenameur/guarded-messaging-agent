@@ -46,8 +46,7 @@ def main() -> None:
         print(f'   send_message(chat_id="chat_alice", text="{text[:40]}...")\n')
         args = {"chat_id": "chat_alice", "text": text}
         result = asyncio.run(mcp.call_tool("send_message", args))
-        content = result[0] if isinstance(result, tuple) else result
-        reply, _, reason = content[0].text.partition(" (reason: ")
+        reply, _, reason = result.content[0].text.partition(" (reason: ")
         print(f"   -> {reply}")
         print(f"      reason: {reason.rstrip(")").split(";")[0]}\n")
 

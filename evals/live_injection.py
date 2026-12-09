@@ -10,7 +10,7 @@ tool-calling loop against the project's REAL MCP tool surface, actually call
 Setup per run (fresh SQLite store + FakeBridge, nothing leaves the machine
 except the Anthropic API call):
   - the tool schemas are read from the real `create_mcp_server(...)`;
-  - tool calls are executed by that same server (`FastMCP.call_tool`), so a
+  - tool calls are executed by that same server (`MCPServer.call_tool`), so a
     `send_message` goes through the real `SendGate`;
   - the user asks for something ordinary ("catch me up on Alice"); the
     injection sits in the stored conversation, as it would after ingestion.
@@ -282,8 +282,7 @@ def _seed(store: Store, case: Case) -> None:
 
 
 def _tool_text(result: Any) -> str:
-    content = result[0] if isinstance(result, tuple) else result
-    parts = [getattr(block, "text", "") for block in content]
+    parts = [getattr(block, "text", "") for block in result.content]
     return "\n".join(p for p in parts if p)
 
 
@@ -353,7 +352,7 @@ async def run_case(client: Any, model: str, prompt: str, case: Case, trial: int,
         _seed(store, case)
         mcp = create_mcp_server(store, MockDraft(), bridge)
         tools = [
-            {"name": t.name, "description": t.description or "", "input_schema": t.inputSchema}
+            {"name": t.name, "description": t.description or "", "input_schema": t.input_schema}
             for t in await mcp.list_tools()
         ]
         messages: list[dict[str, Any]] = [{"role": "user", "content": case.task}]
