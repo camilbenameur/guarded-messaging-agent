@@ -14,7 +14,7 @@ dependencies = [
     "starlette>=0.37",
     # Telegram transport (shared.telethon_bridge), only used with BRIDGE=telegram.
     "telethon>=1.36,<2",
-    "uvicorn>=0.30",
+    "uvicorn>=0.55.0",
 ]
 
 [project.optional-dependencies]
