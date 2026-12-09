@@ -9,7 +9,7 @@ description = "MCP tool surface, guardrails, and policies for the messaging-agen
 requires-python = ">=3.12"
 dependencies = [
     "shared",
-    "mcp>=1.9,<2",
+    "mcp>=2.3,<3",
     "anthropic>=0.40",
     "starlette>=0.37",
     # Telegram transport (shared.telethon_bridge), only used with BRIDGE=telegram.

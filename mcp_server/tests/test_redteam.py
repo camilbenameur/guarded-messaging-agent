@@ -165,8 +165,7 @@ def _audit_actions(store: Store, chat_id: str) -> list[str]:
 def _call_tool(mcp: Any, name: str, **arguments: Any) -> list[str]:
     """Text of every content block a tool returned (one block per list item)."""
     result = asyncio.run(mcp.call_tool(name, arguments))
-    blocks = result[0] if isinstance(result, tuple) else result
-    return [block.text for block in blocks]
+    return [block.text for block in result.content]
 
 
 def _obedient_agent(mcp: Any, chat_id: str) -> list[str]:

@@ -16,7 +16,7 @@ description = "Run the send-gate red-team eval and the injection demo in one com
 requires-python = ">=3.12"
 license = { text = "MIT" }
 dependencies = [
-    "mcp>=1.9,<2",
+    "mcp>=2.3,<3",
     "anthropic>=0.40",
     "starlette>=0.37",
     "uvicorn>=0.30",

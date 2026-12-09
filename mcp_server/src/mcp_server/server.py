@@ -2,7 +2,7 @@
 
 Transport: streamable HTTP on port 8808 (stdio doesn't fit a
 container). Built with the official Python MCP SDK (`mcp` package,
-`mcp.server.fastmcp.FastMCP`). The FastMCP-produced ASGI app is extended with
+`mcp.server.mcpserver.MCPServer`). The MCPServer-produced ASGI app is extended with
 a plain `/health` route so the DoD's `curl localhost:8808/health` has
 something to hit even though the MCP SDK's app doesn't expose one natively.
 
@@ -30,7 +30,8 @@ import logging
 import os
 from typing import Any
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from shared.bridge import Bridge
 from shared.bridge_factory import build_bridge
 from shared.store import DEFAULT_DB_PATH, Store
@@ -52,8 +53,8 @@ def create_mcp_server(
     store: Store,
     draft_client: DraftClient | None = None,
     bridge: Bridge | None = None,
-) -> FastMCP:
-    """Build the `FastMCP` instance with every tool bound to `store` (and
+) -> MCPServer:
+    """Build the `MCPServer` instance with every tool bound to `store` (and
     `draft_client`, defaulting to the env-selected client when omitted) via closure.
     `bridge` feeds the send gate only — no other tool can reach it.
     """
@@ -61,11 +62,7 @@ def create_mcp_server(
         draft_client = build_default_draft_client()
     send_gate = SendGate(store, bridge=bridge)
 
-    mcp = FastMCP(
-        SERVER_NAME,
-        stateless_http=True,
-        streamable_http_path=STREAMABLE_HTTP_PATH,
-    )
+    mcp = MCPServer(SERVER_NAME)
 
     # -- read tools (no side effects) ----------------------------------------
 
@@ -119,10 +116,10 @@ def create_mcp_server(
         """
         message = store.get_message(message_id)
         if message is None:
-            raise ValueError(f"no message with id {message_id!r}")
+            raise ToolError(f"no message with id {message_id!r}")
         media_path = message.get("media_path")
         if media_path is None:
-            raise ValueError(f"message {message_id!r} has no attached media")
+            raise ToolError(f"message {message_id!r} has no attached media")
         return {
             "message_id": message_id,
             "media_path": media_path,
@@ -190,7 +187,9 @@ def create_mcp_server(
                 f"queued for human approval: queue_id={result.queue_id} "
                 f"(reason: {result.reason})"
             )
-        raise RuntimeError(f"send denied: {result.reason}")
+        # ToolError, not a bare exception: the SDK hides the text of any other
+        # exception from the client, and the model must see why a send was denied.
+        raise ToolError(f"send denied: {result.reason}")
 
     return mcp
 
@@ -214,7 +213,10 @@ def build_asgi_app(
             bridge = build_bridge()
 
     mcp = create_mcp_server(store, draft_client, bridge)
-    app = mcp.streamable_http_app()
+    app = mcp.streamable_http_app(
+        stateless_http=True,
+        streamable_http_path=STREAMABLE_HTTP_PATH,
+    )
 
     async def health(_request: Request) -> JSONResponse:
         return JSONResponse({"status": "ok"})

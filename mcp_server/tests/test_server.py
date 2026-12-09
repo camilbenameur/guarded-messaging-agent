@@ -39,7 +39,7 @@ def _text(result) -> str:
 
 
 async def test_lists_all_tools(mcp_server_url: str) -> None:
-    async with streamable_http_client(f"{mcp_server_url}/mcp") as (read, write, _get_session_id):
+    async with streamable_http_client(f"{mcp_server_url}/mcp") as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
             tools = await session.list_tools()
@@ -48,11 +48,11 @@ async def test_lists_all_tools(mcp_server_url: str) -> None:
 
 
 async def test_search_messages_returns_seeded_rows(mcp_server_url: str) -> None:
-    async with streamable_http_client(f"{mcp_server_url}/mcp") as (read, write, _get_session_id):
+    async with streamable_http_client(f"{mcp_server_url}/mcp") as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
             result = await session.call_tool("search_messages", {"query": SEARCH_MARKER})
-            assert result.isError is not True
+            assert result.is_error is not True
             body = _text(result)
             assert SEARCH_MARKER in body
             assert "msg-1" in body
@@ -61,13 +61,13 @@ async def test_search_messages_returns_seeded_rows(mcp_server_url: str) -> None:
 async def test_draft_reply_returns_mock_text_and_writes_audit_row(
     mcp_server_url: str, store: Store
 ) -> None:
-    async with streamable_http_client(f"{mcp_server_url}/mcp") as (read, write, _get_session_id):
+    async with streamable_http_client(f"{mcp_server_url}/mcp") as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
             result = await session.call_tool(
                 "draft_reply", {"chat_id": "chat-1", "instructions": "keep it short"}
             )
-            assert result.isError is not True
+            assert result.is_error is not True
             body = _text(result)
             assert "keep it short" in body
 
@@ -81,7 +81,7 @@ async def test_draft_reply_returns_mock_text_and_writes_audit_row(
 async def test_send_message_is_gated_queued_and_never_sent(
     mcp_server_url: str, store: Store
 ) -> None:
-    async with streamable_http_client(f"{mcp_server_url}/mcp") as (read, write, _get_session_id):
+    async with streamable_http_client(f"{mcp_server_url}/mcp") as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
             result = await session.call_tool(
@@ -90,7 +90,7 @@ async def test_send_message_is_gated_queued_and_never_sent(
             # Send gate: chat-1 has no policy, so the request parks in the
             # human-approval queue — a successful (non-error) result that
             # sends nothing.
-            assert result.isError is not True
+            assert result.is_error is not True
             assert "queued for human approval" in _text(result)
 
     pending = store.list_queued_sends()

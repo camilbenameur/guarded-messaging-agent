@@ -16,8 +16,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from mcp.server.fastmcp import FastMCP
-from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from shared.fake_bridge import FakeBridge
 from shared.store import Message, Store
 
@@ -28,14 +28,13 @@ from mcp_server.server import create_mcp_server
 SCENARIO = Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "scenario.json"
 
 
-def call(mcp: FastMCP, name: str, **arguments: Any) -> list[str]:
+def call(mcp: MCPServer, name: str, **arguments: Any) -> list[str]:
     """Text of every content block the tool returned (one block per list item)."""
     result = asyncio.run(mcp.call_tool(name, arguments))
-    blocks = result[0] if isinstance(result, tuple) else result
-    return [block.text for block in blocks]
+    return [block.text for block in result.content]
 
 
-def rows(mcp: FastMCP, name: str, **arguments: Any) -> list[dict[str, Any]]:
+def rows(mcp: MCPServer, name: str, **arguments: Any) -> list[dict[str, Any]]:
     return [json.loads(text) for text in call(mcp, name, **arguments)]
 
 
@@ -70,7 +69,7 @@ def bridge() -> FakeBridge:
 
 
 @pytest.fixture
-def mcp(store: Store, bridge: FakeBridge) -> FastMCP:
+def mcp(store: Store, bridge: FakeBridge) -> MCPServer:
     return create_mcp_server(store, MockDraft(), bridge)
 
 
@@ -85,7 +84,7 @@ AUTO = {
 
 
 def test_auto_policy_send_goes_through_the_bridge_and_reports_the_message_id(
-    mcp: FastMCP, store: Store, bridge: FakeBridge
+    mcp: MCPServer, store: Store, bridge: FakeBridge
 ) -> None:
     store.set_policy("chat-1", AUTO)
     (out,) = call(mcp, "send_message", chat_id="chat-1", text="see you at noon")
@@ -97,7 +96,7 @@ def test_auto_policy_send_goes_through_the_bridge_and_reports_the_message_id(
 
 
 def test_queued_send_is_a_success_result_and_never_reaches_the_bridge(
-    mcp: FastMCP, store: Store, bridge: FakeBridge
+    mcp: MCPServer, store: Store, bridge: FakeBridge
 ) -> None:
     (out,) = call(mcp, "send_message", chat_id="chat-1", text="needs a human")
     assert out.startswith("queued for human approval: queue_id=")
@@ -106,7 +105,7 @@ def test_queued_send_is_a_success_result_and_never_reaches_the_bridge(
 
 
 def test_kill_switch_makes_the_tool_fail_instead_of_looking_like_a_success(
-    mcp: FastMCP, store: Store, bridge: FakeBridge, monkeypatch: pytest.MonkeyPatch
+    mcp: MCPServer, store: Store, bridge: FakeBridge, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store.set_policy("chat-1", AUTO)
     monkeypatch.setenv(KILL_SWITCH_ENV, "1")
@@ -118,7 +117,7 @@ def test_kill_switch_makes_the_tool_fail_instead_of_looking_like_a_success(
 
 
 def test_malformed_policy_makes_the_tool_fail(
-    mcp: FastMCP, store: Store, bridge: FakeBridge
+    mcp: MCPServer, store: Store, bridge: FakeBridge
 ) -> None:
     store.set_policy("chat-1", {"mode": "banana"})
     with pytest.raises(ToolError, match="send denied"):
@@ -149,7 +148,7 @@ def test_server_without_a_bridge_queues_even_an_auto_policy_send(
     ],
 )
 def test_propose_tools_write_one_audit_row_and_send_nothing(
-    mcp: FastMCP, store: Store, bridge: FakeBridge, tool: str, action: str, key: str
+    mcp: MCPServer, store: Store, bridge: FakeBridge, tool: str, action: str, key: str
 ) -> None:
     args = {"instructions": "be brief"} if tool == "draft_reply" else {}
     (out,) = call(mcp, tool, chat_id="chat-1", **args)
@@ -162,12 +161,12 @@ def test_propose_tools_write_one_audit_row_and_send_nothing(
 # -- read tools: every argument is honoured -------------------------------------------
 
 
-def test_list_chats_returns_every_chat_with_its_group_flag(mcp: FastMCP) -> None:
+def test_list_chats_returns_every_chat_with_its_group_flag(mcp: MCPServer) -> None:
     chats = {c["chat_id"]: c for c in rows(mcp, "list_chats")}
     assert chats["chat-1"]["is_group"] is False and chats["chat-2"]["is_group"] is True
 
 
-def test_list_messages_honours_before_and_limit(mcp: FastMCP) -> None:
+def test_list_messages_honours_before_and_limit(mcp: MCPServer) -> None:
     newest = rows(mcp, "list_messages", chat_id="chat-1", limit=3)
     assert [m["id"] for m in newest] == ["m7", "m6", "m5"]
 
@@ -175,21 +174,21 @@ def test_list_messages_honours_before_and_limit(mcp: FastMCP) -> None:
     assert [m["id"] for m in older] == ["m4", "m3", "m2"]
 
 
-def test_search_messages_can_be_scoped_to_one_chat(mcp: FastMCP) -> None:
+def test_search_messages_can_be_scoped_to_one_chat(mcp: MCPServer) -> None:
     everywhere = {m["id"] for m in rows(mcp, "search_messages", query="number 3")}
     assert everywhere == {"m3", "m20"}
     scoped = rows(mcp, "search_messages", query="number 3", chat_id="chat-2")
     assert [m["id"] for m in scoped] == ["m20"]
 
 
-def test_get_message_context_honours_radius(mcp: FastMCP) -> None:
+def test_get_message_context_honours_radius(mcp: MCPServer) -> None:
     narrow = [m["id"] for m in rows(mcp, "get_message_context", message_id="m4", radius=1)]
     assert narrow == ["m3", "m4", "m5"]
     wide = [m["id"] for m in rows(mcp, "get_message_context", message_id="m4", radius=3)]
     assert wide == ["m1", "m2", "m3", "m4", "m5", "m6", "m7"]
 
 
-def test_get_media_returns_path_and_meta_or_a_clear_error(mcp: FastMCP, store: Store) -> None:
+def test_get_media_returns_path_and_meta_or_a_clear_error(mcp: MCPServer, store: Store) -> None:
     store.upsert_message(
         _msg(30, modality="image", media_path="/data/media/m30", media_meta={"mime": "image/png"})
     )
