@@ -10,7 +10,7 @@ requires-python = ">=3.12"
 dependencies = [
     "shared",
     "mcp>=2.3,<3",
-    "anthropic>=0.40",
+    "anthropic>=2.17.0",
     "starlette>=0.37",
     # Imported by evals/providers.py (mcp 2.x and anthropic 2.x now use httpx2).
     "httpx>=0.29.0",
