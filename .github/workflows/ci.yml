@@ -16,9 +16,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
           cache: pip
@@ -33,7 +33,7 @@ jobs:
           ffmpeg -version | head -1
 
       - name: Cache Whisper model (~460 MB, downloaded on first STT test)
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: .hf-cache
           key: whisper-small-v1
@@ -65,16 +65,20 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
 
       - name: One-command demo (uvx --from . gma-demo)
         run: |
           python -m pip install uv
-          uvx --from . gma-demo
+          uvx --from . gma-demo | tee demo.out
+          # The README promises these lines; fail if the output drifts from them.
+          grep -q '15 passed' demo.out
+          grep -q 'approval queue : 1 pending' demo.out
+          grep -q 'outbox         : 0 messages left the system' demo.out
 
   # Optional: model-in-the-loop injection eval. Skipped (steps no-op, job stays
   # green) when the ANTHROPIC_API_KEY repository secret is not configured.
@@ -85,9 +89,9 @@ jobs:
     env:
       HAS_KEY: ${{ secrets.ANTHROPIC_API_KEY != '' }}  # a boolean, not the secret itself
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         if: env.HAS_KEY == 'true'
         with:
           python-version: "3.12"

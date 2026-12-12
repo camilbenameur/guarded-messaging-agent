@@ -4,4 +4,4 @@ Contains the MCP server (`server`), the send gate (`gate`), per-chat policies
 (`policy`), the draft client (`draft_client`) and the approval console (`approve`).
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
