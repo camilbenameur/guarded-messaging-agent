@@ -11,7 +11,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "guarded-messaging-agent"
-version = "0.1.0"
+version = "0.2.0"
 description = "Run the send-gate red-team eval and the injection demo in one command."
 requires-python = ">=3.12"
 license = { text = "MIT" }

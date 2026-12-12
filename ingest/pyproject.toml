@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ingest"
-version = "0.1.0"
+version = "0.2.0"
 description = "Ingestion worker: bridge event normalization, STT, vision captioning, store DAL."
 requires-python = ">=3.12"
 dependencies = [
