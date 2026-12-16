@@ -15,7 +15,7 @@ dependencies = [
     # Imported by evals/providers.py (mcp 2.x and anthropic 2.x now use httpx2).
     "httpx>=0.29.0",
     # Telegram transport (shared.telethon_bridge), only used with BRIDGE=telegram.
-    "telethon>=1.36,<2",
+    "telethon>=1.46.0,<2",
     "uvicorn>=0.55.0",
 ]
 
