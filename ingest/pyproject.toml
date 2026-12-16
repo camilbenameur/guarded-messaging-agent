@@ -9,7 +9,7 @@ description = "Ingestion worker: bridge event normalization, STT, vision caption
 requires-python = ">=3.12"
 dependencies = [
     "shared",
-    "pillow>=10",
+    "pillow>=13.0.0",
     # local STT for voice notes (CTranslate2-backed Whisper). Model
     # weights download on first use — see ingest/Dockerfile (HF_HOME) and
     # docker-compose.yml (./data/models volume) for the on-disk cache.
