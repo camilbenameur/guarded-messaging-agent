@@ -10,8 +10,8 @@ requires-python = ">=3.12"
 dependencies = []
 
 [project.optional-dependencies]
-telegram = ["telethon>=1.36,<2"]
-dev = ["pytest>=9.2.0", "ruff>=0.17.6", "telethon>=1.36,<2"]
+telegram = ["telethon>=1.46.0,<2"]
+dev = ["pytest>=9.2.0", "ruff>=0.17.6", "telethon>=1.46.0,<2"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/shared"]
