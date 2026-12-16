@@ -13,7 +13,7 @@ dependencies = [
     # local STT for voice notes (CTranslate2-backed Whisper). Model
     # weights download on first use — see ingest/Dockerfile (HF_HOME) and
     # docker-compose.yml (./data/models volume) for the on-disk cache.
-    "faster-whisper>=1.0",
+    "faster-whisper>=1.2.1",
     "numpy>=1.24",
     # Telegram transport (shared.telethon_bridge), only used with BRIDGE=telegram.
     "telethon>=1.36,<2",
