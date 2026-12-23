@@ -640,3 +640,31 @@ def test_a_reply_without_the_message_is_an_unknown_outcome():
         bridge.send_text("42", "hello")
     assert not isinstance(raised.value, SendNotDelivered)  # the gate reads it as unknown
     assert client.sent == [(42, "hello")]
+
+
+def test_oversized_voice_note_does_not_stall_ingestion(tmp_path):
+    ingest_worker = pytest.importorskip("ingest.worker")
+    from shared.store import Store
+
+    class Stt:
+        def transcribe(self, audio_bytes, media_meta):
+            return ingest_worker.Transcript(text="transcript")
+
+    huge = FakeMessage(2, T0 + 10, voice=object(), file=file_info(size=10**9), payload=b"x")
+    chat = FakeChat(
+        42,
+        [FakeMessage(1, T0, "before", sender_id=42), huge, FakeMessage(3, T0 + 20, "after")],
+    )
+    bridge, _ = make_bridge(FakeTelegramClient([chat]), max_media_bytes=1000)
+    store = Store(tmp_path / "m.db")
+    worker = ingest_worker.Worker(bridge, store, stt=Stt(), media_dir=tmp_path / "media")
+
+    assert worker.run_once() == 3
+    assert worker.run_once() == 0  # the cursor moved past the note
+    note = store.get_message(make_event_id(T0 + 10, "42", 2))
+    assert note["content_text"] == "[voice note: too large]" and note["media_path"] is None
+    assert note["processed"] == 1
+    assert store.get_message(make_event_id(T0 + 20, "42", 3))["content_text"] == "after"
+
+    worker.reprocess("audio")  # puts the row back to pending: there is still nothing to read
+    assert worker.process_pending() == 0

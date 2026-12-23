@@ -910,3 +910,59 @@ def test_a_missing_media_file_is_marked_failed_and_the_rest_goes_on(
     assert store.list_pending() == []
     gone = store.get_message("evt-002")
     assert gone is not None and gone["content_text"] == "[voice note: transcription failed]"
+
+
+def test_one_failing_caption_does_not_block_the_other_rows(
+    bridge: FakeBridge, store: Store, media_dir: Path
+) -> None:
+    class FailsOnce(_FakeVision):
+        calls = 0
+
+        def caption(self, image_bytes: bytes, context: str) -> Caption:
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("rejected image")
+            return super().caption(image_bytes, context)
+
+    worker = _worker(bridge, store, media_dir, stt=_FakeStt(), vision=FailsOnce())
+    worker.run_once()
+    derived = [e for e in bridge.events if e.modality in ("audio", "image")]
+
+    assert worker.process_pending() == len(derived) - 1
+    left = store.list_pending()
+    assert [row["modality"] for row in left] == ["image"]
+    assert worker.process_pending() == 1  # the failed row is retried on the next pass
+
+
+def test_a_hook_that_always_fails_costs_a_few_calls_per_pass(
+    bridge: FakeBridge, store: Store, media_dir: Path
+) -> None:
+    class AlwaysFails(_FakeVision):
+        seen: list[bytes] = []
+
+        def caption(self, image_bytes: bytes, context: str) -> Caption:
+            self.seen.append(image_bytes)
+            raise RuntimeError("no credit")
+
+    for n in range(5):
+        path = media_dir / f"img-{n}"
+        path.write_bytes(str(n).encode())
+        store.upsert_message(
+            Message(
+                id=f"img-{n}",
+                chat_id="chat-1",
+                sender_id="peer",
+                ts=n,
+                direction="in",
+                modality="image",
+                content_text="[image]",
+                media_path=str(path),
+            )
+        )
+    vision = AlwaysFails()
+    worker = _worker(bridge, store, media_dir, vision=vision)
+
+    worker.process_pending()
+    assert vision.seen == [b"0", b"1", b"2"]
+    worker.process_pending()  # the untried rows go first, then the oldest failure
+    assert vision.seen[3:] == [b"3", b"4", b"0"]

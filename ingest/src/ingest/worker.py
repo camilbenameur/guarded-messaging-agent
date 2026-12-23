@@ -323,6 +323,9 @@ class Worker:
             if attempts >= MAX_ROW_ATTEMPTS and now - last < RETRY_SET_ASIDE_AFTER
         }
         rows = self.store.list_pending(modality=modality, limit=MAX_ROWS_PER_PASS + len(aside))
+        # Rows that failed least, and least recently, go first: rows that always
+        # fail cannot keep the others from their turn. Stable: then oldest.
+        rows.sort(key=lambda row: self._failures.get(row["id"], (0, 0.0)))
         updated = failures_in_a_row = 0
         for row in [r for r in rows if r["id"] not in aside][:MAX_ROWS_PER_PASS]:
             try:

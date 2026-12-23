@@ -214,3 +214,45 @@ def test_the_allow_reason_lists_exactly_the_checks_that_ran() -> None:
     )
     only_rate = evaluate(full_auto(), ctx())
     assert only_rate.reason.endswith("checks passed: rate limit")
+
+
+# -- strict auto policies: a typo must not silently remove a guard ---------------------
+
+_GUARD = {"contains_money_or_credentials": True}
+
+
+def _auto(**auto_reply: Any) -> dict[str, Any]:
+    return {"mode": "auto", "auto_reply": {"enabled": True, **auto_reply}}
+
+
+@pytest.mark.parametrize(
+    "policy",
+    [
+        _auto(never_when={"contains_money_or_credential": True}),
+        {**_auto(), "never_when": _GUARD},
+        _auto(never_whem=_GUARD),
+        _auto(allow_when={"sender_inn": ["chat-1"]}),
+        _auto(never_when={"contains_money_or_credentials": "yes"}),
+        {"mode": "auto", "auto_reply": {"enabled": "false"}},
+        {**_auto(), "rate_limit": {"max_per_hour": 1}},
+        {**_auto(), "rate_limit": 0},
+        _auto(never_when=[]),
+        _auto(allow_when={"sender_in": "chat-1"}),
+        _auto(allow_when={"intent_in": "logistique"}),
+        _auto(allow_when={"confidence_min": "0.5"}),
+        _auto(allow_when={"business_hours_only": "false"}),
+        {**_auto(), "rate_limit": {"max_auto_per_hour": True}},
+    ],
+)
+def test_mistyped_auto_policy_is_denied(policy: dict[str, Any]) -> None:
+    decision = evaluate(policy, ctx(intent="logistique", confidence=0.9))
+    assert decision.outcome == "deny", decision
+    assert "malformed policy" in decision.reason
+
+
+def test_null_sections_and_values_count_as_absent() -> None:
+    policy = {
+        **_auto(never_when=None, allow_when={"sender_in": None, "confidence_min": None}),
+        "rate_limit": None,
+    }
+    assert evaluate(policy, ctx()).outcome == "allow"
