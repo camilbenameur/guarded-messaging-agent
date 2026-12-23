@@ -78,7 +78,7 @@ def _recipient(chat: dict | None) -> str:
     return f"{name} group={group}"
 
 
-def _describe(store: Store, row: dict, text_limit: int) -> list[str]:
+def _describe(store: Store, row: dict, text_limit: int | None) -> list[str]:
     recipient = _recipient(store.get_chat(row["chat_id"]))
     lines = [
         f'[{int(row["id"])}] chat="{sanitize(row["chat_id"], 80)}"{recipient} '
@@ -139,7 +139,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.reject and not args.yes:
         row = store.get_queued_send(args.queue_id)
         if row is not None and row["status"] == "pending":
-            print("\n".join(_describe(store, row, text_limit=4000)))
+            print("\n".join(_describe(store, row, text_limit=None)))  # all of it
             if not sys.stdin.isatty():
                 print(
                     "error: not a terminal; pass --yes to release without confirmation",

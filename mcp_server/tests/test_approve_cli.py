@@ -254,3 +254,14 @@ def test_entry_for_a_chat_the_store_does_not_know_says_so(
     _queue(store, chat="999")
     assert main(["--list"]) == 0
     assert 'chat="999" UNKNOWN CHAT' in capsys.readouterr().out
+
+
+def test_release_preview_shows_everything_that_will_be_sent(
+    store: Store, bridge: FakeBridge, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True, raising=False)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "n")
+    queue_id = _queue(store, "x" * 4085 + " THE-TAIL")
+    assert main([str(queue_id)]) == 1
+    out = capsys.readouterr().out
+    assert "THE-TAIL" in out and "more characters" not in out
