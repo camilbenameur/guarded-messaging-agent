@@ -236,6 +236,9 @@ class Worker:
         pass needs no network/bridge access and can run standalone as a
         backfill.
 
+        A row whose derivation raises is logged and left pending (retried by
+        the next call); it does not stop the rows after it.
+
         Idempotent: rows already `processed = 1` are never revisited, so a
         second call finds nothing left to do. With no hook configured for a
         modality, its rows are simply left pending — safe to call again once
@@ -253,13 +256,16 @@ class Worker:
         """
         updated = 0
         for row in self.store.list_pending(modality=modality):
-            if row["modality"] == "audio" and self.stt is not None:
-                self._process_audio_row(row)
-                updated += 1
-            elif row["modality"] == "image" and self.vision is not None:
-                if self._process_image_row(row):
+            try:
+                if row["modality"] == "audio" and self.stt is not None:
+                    self._process_audio_row(row)
                     updated += 1
-            # else: no hook configured for this row's modality — stays pending.
+                elif row["modality"] == "image" and self.vision is not None:
+                    if self._process_image_row(row):
+                        updated += 1
+                # else: no hook configured for this row's modality — stays pending.
+            except Exception:
+                logger.exception("worker.derivation_failed", extra={"row_id": row["id"]})
         return updated
 
     def reprocess(self, modality: Modality) -> int:

@@ -446,6 +446,23 @@ def test_the_senders_caption_reaches_content_text_and_search(
     assert store.search("passport")
 
 
+def test_a_row_that_always_fails_does_not_block_the_rows_after_it(
+    bridge: FakeBridge, store: Store, media_dir: Path
+) -> None:
+    class _BrokenVision:
+        def caption(self, image_bytes: bytes, context: str) -> Caption:
+            raise RuntimeError("400 from the API")
+
+    worker = _worker(bridge, store, media_dir, stt=_FakeStt(), vision=_BrokenVision())
+    worker.run_once()
+
+    updated = worker.process_pending()
+
+    assert updated == sum(1 for e in bridge.events if e.modality == "audio")
+    assert store.get_message("evt-004")["processed"] == 0
+    assert store.get_message("evt-005")["processed"] == 1  # the voice note queued behind it
+
+
 # -- reprocess / backfill --------------------------------------------------------
 
 
