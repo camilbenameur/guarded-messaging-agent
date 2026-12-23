@@ -133,9 +133,10 @@ class Worker:
     # -- ingest loop ----------------------------------------------------------
 
     def run_once(self) -> int:
-        """Poll the bridge for events after the persisted cursor, route and
-        persist each one, then advance the cursor. Returns the number of
-        events ingested (0 if nothing new).
+        """Poll the bridge for events after the persisted cursor, then route and
+        persist each one, advancing the cursor after each: an error part-way
+        keeps what was done. Returns the number of events ingested (0 if
+        nothing new).
 
         Safe to call repeatedly, including across process restarts: the
         cursor is read from and written back to the store, and
@@ -146,8 +147,7 @@ class Worker:
         events = self.bridge.poll(cursor)
         for event in events:
             self._ingest_event(event)
-        if events:
-            self.store.set_cursor(self.cursor_key, events[-1].id)
+            self.store.set_cursor(self.cursor_key, event.id)
         return len(events)
 
     def run_forever(self, interval: float) -> None:
