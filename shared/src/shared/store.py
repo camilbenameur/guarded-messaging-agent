@@ -662,15 +662,25 @@ class Store:
             )
             return cur.rowcount > 0
 
-    def release_queued_send(self, queue_id: int) -> bool:
+    def release_queued_send(self, queue_id: int, warning: str = "") -> bool:
         """Undo a claim after the bridge raised: `sending` -> `pending`, so a
-        human can retry. A row that crashed mid-send is left in `sending` and
-        is never retried automatically (it may have been delivered).
+        human can retry. `warning`, if any, is put once in front of the row's
+        reason, so the next `--list` or confirmation prompt shows it. A row
+        that crashed mid-send is left in `sending` and is never retried
+        automatically (it may have been delivered).
         """
         with self._cursor() as cur:
             cur.execute(
-                "UPDATE send_queue SET status = 'pending' WHERE id = ? AND status = 'sending'",
-                (queue_id,),
+                """
+                UPDATE send_queue
+                SET status = 'pending',
+                    reason = CASE
+                        WHEN ? = '' OR instr(COALESCE(reason, ''), ?) > 0 THEN reason
+                        ELSE ? || '; ' || COALESCE(reason, '')
+                    END
+                WHERE id = ? AND status = 'sending'
+                """,
+                (warning, warning, warning, queue_id),
             )
             return cur.rowcount > 0
 

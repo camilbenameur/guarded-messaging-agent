@@ -321,6 +321,20 @@ def test_an_error_that_may_follow_delivery_says_delivery_is_unknown(
     assert ("delivery unknown" in row["reason"]) is unknown
 
 
+def test_a_failed_release_keeps_the_delivery_warning_on_the_row_once(store: Store) -> None:
+    bridge = _DeliversThenRaises(ConnectionError("lost after send"))
+    gate = SendGate(store, bridge=bridge, clock=lambda: float(BASE_TS + 1000))
+    queued = gate.request_send("chat-1", "see you")  # no policy: queued, bridge not called
+    assert queued.queue_id is not None
+    for _ in range(2):
+        gate.approve(queued.queue_id)
+
+    row = store.get_queued_send(queued.queue_id)
+    assert row is not None and row["status"] == "pending"
+    assert row["reason"].count("delivery unknown") == 1  # what `--list` shows next
+    assert row["reason"].endswith(queued.reason)
+
+
 def test_approve_and_reject_record_who_acted(gate: SendGate, store: Store) -> None:
     gate.approve(_queued(gate), approved_by="alice")
     gate.reject(_queued(gate), rejected_by="carol")

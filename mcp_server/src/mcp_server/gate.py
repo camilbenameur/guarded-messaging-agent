@@ -252,7 +252,7 @@ class SendGate:
         try:
             message_id = self._bridge.send_text(row["chat_id"], row["text"])
         except Exception as exc:  # the row goes back to pending; retry later
-            self._store.release_queued_send(queue_id)
+            self._store.release_queued_send(queue_id, _delivery_note(exc).removeprefix("; "))
             logger.warning("gate.bridge_error", extra={"queue_id": queue_id, "error": str(exc)})
             return self._refuse(
                 "send_failed",
