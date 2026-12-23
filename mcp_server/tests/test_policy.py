@@ -5,11 +5,14 @@ behind the send gate. Adversarial end-to-end coverage lives in
 
 from __future__ import annotations
 
+import json
+import re
 from datetime import UTC, datetime
 from typing import Any
 
 import pytest
 
+from mcp_server import policy as policy_module
 from mcp_server.policy import Decision, SendContext, contains_money_or_credentials, evaluate
 
 NOON = int(datetime(2025, 7, 7, 12, 0, tzinfo=UTC).timestamp())
@@ -134,6 +137,16 @@ def test_policy_block_that_is_not_an_object_denies(key: str, junk: object) -> No
     target = policy["auto_reply"] if key in ("never_when", "allow_when") else policy
     target[key] = junk
     assert evaluate(policy, SendContext(chat_id="c", text="hi", now=0)).outcome == "deny"
+
+
+def test_docstring_example_can_allow_once_switched_to_auto() -> None:
+    doc = policy_module.__doc__ or ""
+    block = doc[doc.index("    {") : doc.index("\n    }\n") + len("\n    }")]
+    policy = json.loads(re.sub(r"#[^\n]*", "", block))
+    policy["mode"] = "auto"
+    policy["auto_reply"]["enabled"] = True
+    decision = evaluate(policy, ctx(chat_id="123456789"))
+    assert decision.outcome == "allow", decision.reason
 
 
 # -- boundaries ---------------------------------------------------------------------

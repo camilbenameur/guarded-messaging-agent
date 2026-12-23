@@ -9,9 +9,7 @@ stored on the chat row (`shared.store.Store.get_policy`/`set_policy`):
       "auto_reply": {
         "enabled": false,
         "allow_when": {
-          "sender_in": [123456789, "@alice"],
-          "intent_in": ["logistique", "confirmation_rdv"],
-          "confidence_min": 0.85,
+          "sender_in": ["123456789"],       # chat ids, not @usernames
           "business_hours_only": true
         },
         "never_when": {
@@ -22,6 +20,10 @@ stored on the chat row (`shared.store.Store.get_policy`/`set_policy`):
       },
       "rate_limit": { "max_auto_per_hour": 3 }
     }
+
+`allow_when` also reads `intent_in` (a list of intents) and `confidence_min` (a
+number). Nothing supplies an intent or a confidence to the `send_message` tool
+today, so a policy that sets either of them queues every send.
 
 `evaluate(policy, context)` maps a send request onto one of three outcomes:
 
