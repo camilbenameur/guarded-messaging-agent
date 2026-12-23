@@ -532,6 +532,22 @@ class Store:
             assert lastrowid is not None  # INSERT always assigns a rowid
             return lastrowid
 
+    def update_audit(
+        self,
+        audit_id: int,
+        action: str,
+        payload: dict[str, Any],
+        approved_by: str | None = None,
+    ) -> None:
+        """Record the outcome on a row written before the action was attempted
+        (the send gate's auto sends). `ts` and `chat_id` stay as written.
+        """
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE audit_log SET action = ?, payload = ?, approved_by = ? WHERE id = ?",
+                (action, json.dumps(payload), approved_by, audit_id),
+            )
+
     def list_audit(
         self, chat_id: str | None = None, limit: int = 50
     ) -> list[dict[str, Any]]:

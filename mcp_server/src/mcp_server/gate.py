@@ -31,6 +31,9 @@ switch, malformed policy), ``send_rejected``, and for a release or rejection
 that did not happen ``approve_denied`` / ``reject_denied`` (unknown id, already
 resolved or claimed, no bridge) and ``send_failed`` (the bridge raised; the row
 goes back to pending). The row's `chat_id` is None when the queue id is unknown.
+An auto send writes its row as ``send_attempt`` before calling the bridge (no
+row, no send), then turns that same row into ``send`` or ``send_queued``. A row
+left in ``send_attempt`` may have been delivered and counts toward the limit.
 
 Determinism for tests: the clock is injected (`clock=`), rate limiting counts
 auto-sends off the audit log's timestamps (written with that same clock), and
@@ -58,6 +61,8 @@ logger = logging.getLogger(__name__)
 #: human-approved releases — regardless of any per-chat policy.
 KILL_SWITCH_ENV = "SEND_KILL_SWITCH"
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
+
+AUDIT_SEND_ATTEMPT = "send_attempt"  # auto send on record, outcome not written yet
 
 QUEUE_STATUS_SENDING = "sending"  # claimed by one approver, bridge call in flight
 QUEUE_STATUS_APPROVED = "approved"
@@ -151,6 +156,14 @@ class SendGate:
                 decision.reason + " — but no bridge configured; queued for manual release",
                 now,
             )
+        # On record before it leaves: if this insert fails, nothing is sent.
+        audit_id = self._store.append_audit(
+            AUDIT_SEND_ATTEMPT,
+            chat_id,
+            {"text": text, "reason": decision.reason},
+            approved_by="auto-policy",
+            ts=now,
+        )
         try:
             message_id = self._bridge.send_text(chat_id, text)
         except Exception as exc:  # transport failure: fail closed, park for a human
@@ -160,14 +173,18 @@ class SendGate:
                 text,
                 f"{decision.reason} — but the bridge failed ({type(exc).__name__}); queued",
                 now,
+                audit_id=audit_id,
             )
-        self._store.append_audit(
-            "send",
-            chat_id,
-            {"text": text, "reason": decision.reason, "message_id": message_id},
-            approved_by="auto-policy",
-            ts=now,
-        )
+        try:
+            self._store.update_audit(
+                audit_id,
+                "send",
+                {"text": text, "reason": decision.reason, "message_id": message_id},
+                approved_by="auto-policy",
+            )
+        except Exception:
+            # The message is gone: raising would invite a retry. The attempt row stands.
+            logger.exception("gate.audit_update_failed", extra={"audit_id": audit_id})
         logger.info("gate.sent_auto", extra={"chat_id": chat_id, "message_id": message_id})
         return GateResult(status="sent", reason=decision.reason, message_id=message_id)
 
@@ -314,8 +331,11 @@ class SendGate:
         # unknown chat row included). A first contact can never clear a
         # `never_when.first_message_from_contact` policy.
         is_first_contact = len(self._store.list_messages(chat_id, limit=1)) == 0
-        auto_sends_last_hour = self._store.count_audit(
-            "send", chat_id=chat_id, approved_by="auto-policy", since_ts=now - 3600
+        auto_sends_last_hour = sum(
+            self._store.count_audit(
+                action, chat_id=chat_id, approved_by="auto-policy", since_ts=now - 3600
+            )
+            for action in ("send", AUDIT_SEND_ATTEMPT)
         )
         return SendContext(
             chat_id=chat_id,
@@ -328,15 +348,15 @@ class SendGate:
             auto_sends_last_hour=auto_sends_last_hour,
         )
 
-    def _enqueue(self, chat_id: str, text: str, reason: str, now: int) -> GateResult:
+    def _enqueue(
+        self, chat_id: str, text: str, reason: str, now: int, audit_id: int | None = None
+    ) -> GateResult:
         queue_id = self._store.enqueue_send(chat_id, text, reason=reason, ts=now)
-        self._store.append_audit(
-            "send_queued",
-            chat_id,
-            {"text": text, "reason": reason, "queue_id": queue_id},
-            approved_by=None,
-            ts=now,
-        )
+        payload = {"text": text, "reason": reason, "queue_id": queue_id}
+        if audit_id is None:
+            self._store.append_audit("send_queued", chat_id, payload, approved_by=None, ts=now)
+        else:  # a failed auto send: its attempt row becomes the queued row
+            self._store.update_audit(audit_id, "send_queued", payload, approved_by=None)
         logger.info("gate.queued", extra={"chat_id": chat_id, "queue_id": queue_id})
         return GateResult(status="queued", reason=reason, queue_id=queue_id)
 

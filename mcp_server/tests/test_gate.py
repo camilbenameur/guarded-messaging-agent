@@ -6,6 +6,7 @@ switch, rate limits, ...) lives in `test_redteam.py`.
 
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -337,3 +338,76 @@ def test_first_contact_rule_does_not_fire_once_the_strangers_own_message_is_stor
     policy["auto_reply"]["allow_when"] = {"sender_in": ["chat-1"]}
     store.set_policy("stranger", policy)
     assert gate.request_send("stranger", "hello again").status == "queued"
+
+
+# -- the auto send is on record before it leaves --------------------------------------
+
+
+def _impatient(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail after 50 ms, not 5 s, when another connection holds the write lock."""
+    connect = store._connect
+
+    def quick() -> sqlite3.Connection:
+        conn = connect()
+        conn.execute("PRAGMA busy_timeout=50")
+        return conn
+
+    monkeypatch.setattr(store, "_connect", quick)
+
+
+def _lock(store: Store) -> sqlite3.Connection:
+    conn = sqlite3.connect(store.db_path)
+    conn.execute("BEGIN IMMEDIATE")
+    return conn
+
+
+def test_nothing_is_sent_when_the_audit_row_cannot_be_written(
+    store: Store, gate: SendGate, bridge: FakeBridge, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store.set_policy("chat-1", auto_policy())
+    _impatient(store, monkeypatch)
+    lock = _lock(store)
+    with pytest.raises(sqlite3.OperationalError):
+        gate.request_send("chat-1", "hi")
+    lock.close()
+    assert bridge.outbox == []
+
+
+def test_a_sent_message_stays_on_record_and_counted_when_the_store_locks_mid_send(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    locks: list[sqlite3.Connection] = []
+
+    class LockingBridge(FakeBridge):
+        def send_text(self, chat_id: str, text: str) -> str:
+            message_id = super().send_text(chat_id, text)
+            locks.append(_lock(store))
+            return message_id
+
+    store.set_policy("chat-1", {**auto_policy(), "rate_limit": {"max_auto_per_hour": 1}})
+    _impatient(store, monkeypatch)
+    bridge = LockingBridge(SCENARIO_PATH)
+    gate = SendGate(store, bridge=bridge, clock=lambda: float(BASE_TS + 1000))
+
+    assert gate.request_send("chat-1", "hi").status == "sent"  # it left: do not invite a retry
+    locks.pop().close()
+    assert [(r["action"], r["approved_by"]) for r in store.list_audit()] == [
+        ("send_attempt", "auto-policy")
+    ]
+    assert gate.request_send("chat-1", "hi again").status == "queued"
+    assert len(bridge.outbox) == 1
+
+
+def test_a_failed_auto_send_leaves_one_queued_row_and_does_not_count(
+    store: Store, bridge: FakeBridge, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(chat_id: str, text: str) -> str:
+        raise ConnectionError("down")
+
+    store.set_policy("chat-1", {**auto_policy(), "rate_limit": {"max_auto_per_hour": 1}})
+    gate = SendGate(store, bridge=bridge, clock=lambda: float(BASE_TS + 1000))
+    with monkeypatch.context() as patch:
+        patch.setattr(bridge, "send_text", boom)
+        assert gate.request_send("chat-1", "hi").status == "queued"
+    assert [(r["action"], r["approved_by"]) for r in store.list_audit()] == [("send_queued", None)]
+    assert gate.request_send("chat-1", "hi").status == "sent"
