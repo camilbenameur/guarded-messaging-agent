@@ -91,6 +91,19 @@ def _is_hook_wide(exc: Exception) -> bool:
     return status in _HOOK_WIDE_STATUSES or (status == 400 and "credit" in str(exc).lower())
 
 
+#: HTTP statuses that reject one request: the next row may well succeed.
+_ROW_ERROR_STATUSES = frozenset({400, 413, 422})
+
+
+def _is_row_error(exc: Exception) -> bool:
+    """Whether `exc` blames the row being derived (unreadable media, a rejected
+    request) rather than the service behind the hook.
+    """
+    return isinstance(exc, (FileNotFoundError, ValueError)) or (
+        getattr(exc, "status_code", None) in _ROW_ERROR_STATUSES
+    )
+
+
 class MediaMissing(ValueError):
     """A pending row whose media file is gone: it can never be derived."""
 
@@ -342,6 +355,8 @@ class Worker:
                 logger.exception("worker.derive_failed id=%s", row["id"])
                 attempts = self._failures.get(row["id"], (0, 0.0))[0]
                 self._failures[row["id"]] = (attempts + 1, now)
+                if _is_row_error(exc) and not _is_hook_wide(exc):
+                    continue  # says nothing about the hook: the next row may succeed
                 failures_in_a_row += 1
                 if _is_hook_wide(exc) or failures_in_a_row >= MAX_FAILURES_IN_A_ROW:
                     break

@@ -298,3 +298,27 @@ def test_null_values_count_as_absent_but_null_blocks_deny() -> None:
     assert evaluate(policy, ctx()).outcome == "allow"
     for broken in (_auto(never_when=None), {**_auto(), "rate_limit": None}):
         assert evaluate(broken, ctx()).outcome == "deny"
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"auto_reply": {"enabled": "false"}},
+        {"auto_reply": {"enabled": True, "never_when": {"contains_money": True}}},
+        {"auto_reply": {"enabled": True, "never_when": {"is_group": "yes"}}},
+        {"auto_reply": {"enabled": True, "never_when": {"is_group": None}}},
+        {"auto_reply": {"enabled": True, "never_when": []}},
+        {"auto_reply": {"enabled": True, "allow_when": {"sender": ["chat-1"]}}},
+        {"auto_reply": {"enabled": True, "allow_when": []}},
+        {"auto_reply": {"enabled": True, "never": {}}},
+        {"auto_reply": []},
+        {"never_when": {"contains_money_or_credentials": True}},
+        {"rate_limit": {"max_per_hour": 3}},
+        {"rate_limit": []},
+    ],
+)
+def test_a_misspelt_or_mistyped_key_in_an_auto_policy_denies(extra: dict[str, Any]) -> None:
+    policy = {"mode": "auto", "auto_reply": {"enabled": True}, **extra}
+    decision = evaluate(policy, ctx(text="IBAN FR7630006000011234567890189, password hunter2"))
+    assert decision.outcome == "deny"
+    assert "malformed policy" in decision.reason

@@ -33,6 +33,16 @@ DEFAULT_DRAFT_MODEL = "claude-opus-4-8"
 _DEFAULT_MAX_TOKENS = 4096
 
 
+#: Models without adaptive thinking: asking for it is a 400.
+_NO_ADAPTIVE_THINKING = (
+    "claude-3-",
+    "claude-haiku-4-5",
+    "claude-sonnet-4-5",
+    "claude-opus-4-5",
+    "claude-opus-4-1",
+)
+
+
 class IncompleteAnswer(RuntimeError):
     """The model stopped before finishing: a cut or empty text is not an answer."""
 
@@ -145,7 +155,7 @@ class ClaudeDraft:
         import anthropic  # local import: keep the SDK optional for mock-only paths
 
         self._client = anthropic.Anthropic()
-        self._model = model or os.environ.get("DRAFT_MODEL", DEFAULT_DRAFT_MODEL)
+        self._model = model or os.environ.get("DRAFT_MODEL") or DEFAULT_DRAFT_MODEL
         self._max_tokens = max_tokens
 
     def draft_reply(self, thread: list[dict[str, Any]], instructions: str) -> Draft:
@@ -182,11 +192,16 @@ class ClaudeDraft:
         return Analysis(text=self._complete(system, user_content))
 
     def _complete(self, system: str, user_content: str) -> str:
+        thinking: dict[str, Any] = (
+            {}
+            if self._model.startswith(_NO_ADAPTIVE_THINKING)
+            else {"thinking": {"type": "adaptive"}}
+        )
         for max_tokens in (self._max_tokens, 2 * self._max_tokens):  # one retry if cut
             response = self._client.messages.create(
                 model=self._model,
                 max_tokens=max_tokens,
-                thinking={"type": "adaptive"},
+                **thinking,
                 system=system,
                 messages=[{"role": "user", "content": user_content}],
             )

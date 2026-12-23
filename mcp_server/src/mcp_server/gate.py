@@ -15,8 +15,9 @@ Outcomes of `SendGate.request_send`:
   releases it with `SendGate.approve` / `python -m mcp_server.approve <id>`.
   Released sends audit `approved_by='human'`.
 - ``denied`` — hard refusal: global kill switch (`SEND_KILL_SWITCH` env, the
-  global circuit breaker — refuses ALL sends, auto and pre-approved alike)
-  or a malformed policy (fail closed).
+  global circuit breaker — refuses ALL sends, auto and pre-approved alike),
+  a malformed policy (fail closed), or a request the caller knows could never
+  be sent (`SendGate.refuse_request`).
 
 Durability: a send is written to `send_queue` as ``sending`` before the bridge
 is called, and closed with its audit row in one transaction. If that fails, or
@@ -146,6 +147,12 @@ class SendGate:
             if isinstance(outcome, GateResult):
                 return outcome
             return self._auto_send(chat_id, text, outcome, now)
+
+    def refuse_request(self, chat_id: str, text: str, reason: str) -> GateResult:
+        """Deny a request no transport could carry out, so it never reaches the
+        queue, where approving it would only fail. Audited like any denial.
+        """
+        return self._deny(chat_id, text, reason, int(self._clock()))
 
     def _evaluate(
         self,

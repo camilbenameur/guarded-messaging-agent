@@ -267,3 +267,62 @@ def test_get_media_says_when_a_file_was_not_downloaded(
     store.upsert_message(_msg(31, modality=modality))
     with pytest.raises(ToolError, match="not downloaded"):
         call(mcp, "get_media", message_id="m31")
+
+
+@pytest.mark.parametrize(
+    ("chat_id", "text", "why"),
+    [
+        ("Alice", "yes", "unknown chat_id"),
+        ("chat-1", "  \n ", "empty"),
+        ("chat-1", "x" * 4097, "4096"),
+    ],
+)
+def test_a_send_that_could_never_leave_is_denied_instead_of_queued(
+    mcp: MCPServer, store: Store, bridge: FakeBridge, chat_id: str, text: str, why: str
+) -> None:
+    store.set_policy("chat-1", AUTO)
+    with pytest.raises(ToolError, match=f"send denied: .*{why}"):
+        call(mcp, "send_message", chat_id=chat_id, text=text)
+    assert bridge.outbox == [] and store.list_queued_sends() == []
+    assert [r["action"] for r in store.list_audit(chat_id=chat_id)] == ["send_denied"]
+
+
+def test_a_first_contact_by_peer_id_is_still_queued(mcp: MCPServer, store: Store) -> None:
+    (out,) = call(mcp, "send_message", chat_id="+33600000000", text="x" * 4096)
+    assert out.startswith("queued for human approval")
+
+
+@pytest.mark.parametrize(
+    ("tool", "args"),
+    [
+        ("list_messages", {}),
+        ("search_messages", {"query": "message"}),
+        ("draft_reply", {"instructions": "be brief"}),
+        ("analyze_conversation", {}),
+        ("summarize_chat", {}),
+    ],
+)
+def test_read_and_propose_tools_refuse_an_unknown_chat(
+    mcp: MCPServer, store: Store, tool: str, args: dict[str, str]
+) -> None:
+    with pytest.raises(ToolError, match="unknown chat_id"):
+        call(mcp, tool, chat_id="Alice", **args)
+    assert store.list_audit(chat_id="Alice") == []
+
+
+def test_propose_tools_give_the_latest_messages_in_reading_order(store: Store) -> None:
+    draft = _RecordingDraft()
+    mcp = create_mcp_server(store, draft, None)
+    call(mcp, "draft_reply", chat_id="chat-1", instructions="be brief", limit=3)
+    call(mcp, "analyze_conversation", chat_id="chat-1", limit=3)
+    call(mcp, "summarize_chat", chat_id="chat-1", limit=3)
+
+    assert draft.threads == [["m5", "m6", "m7"]] * 3
+
+
+def test_list_messages_pages_by_id_within_one_chat(mcp: MCPServer) -> None:
+    older = rows(mcp, "list_messages", chat_id="chat-1", before_id="m5", limit=3)
+    assert [m["id"] for m in older] == ["m4", "m3", "m2"]
+    for unknown in ("nope", "m20"):  # m20 belongs to chat-2
+        with pytest.raises(ToolError, match="no message with id"):
+            call(mcp, "list_messages", chat_id="chat-1", before_id=unknown)

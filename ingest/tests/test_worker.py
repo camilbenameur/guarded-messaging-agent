@@ -502,7 +502,7 @@ def test_process_pending_can_be_scoped_to_one_modality(
 
 
 class _ApiError(Exception):
-    def __init__(self, status_code: int, message: str) -> None:
+    def __init__(self, status_code: int | None, message: str) -> None:
         super().__init__(message)
         self.status_code = status_code
 
@@ -1045,3 +1045,83 @@ def test_transport_error_on_download_still_holds_the_cursor(
     # saved up to the last stored event, never past the one that failed
     assert store.get_cursor(worker.cursor_key) == bridge.events[0].id
     assert store.get_message(bridge.events[1].id) is None
+
+
+@pytest.mark.parametrize("modality", ["audio", "image", "doc", "video"])
+def test_the_senders_caption_reaches_content_text_and_search(
+    store: Store, tmp_path: Path, modality: str
+) -> None:
+    (tmp_path / "blob").write_bytes(b"not really media")
+    event = {
+        "id": "evt-c",
+        "chat_id": "chat_alice",
+        "sender_id": "alice",
+        "ts": 1751871600,
+        "direction": "in",
+        "modality": modality,
+        "media_ref": "blob",
+        "media_meta": {"caption": "meeting moved, bring the passport"},
+    }
+    scenario = tmp_path / "scenario.json"
+    scenario.write_text(json.dumps([event]), encoding="utf-8")
+    worker = _worker(
+        FakeBridge(scenario), store, tmp_path / "media", stt=_FakeStt(), vision=_FakeVision()
+    )
+    worker.run_once()
+    assert store.search("passport"), "searchable before any derivation pass"
+
+    worker.process_pending()
+
+    content = store.get_message("evt-c")["content_text"]
+    assert "\nsender caption: meeting moved, bring the passport" in content, content
+    assert store.search("passport")
+
+
+def test_a_row_that_always_fails_does_not_block_the_rows_after_it(
+    bridge: FakeBridge, store: Store, media_dir: Path
+) -> None:
+    class _BrokenVision:
+        def caption(self, image_bytes: bytes, context: str) -> Caption:
+            raise RuntimeError("400 from the API")
+
+    worker = _worker(bridge, store, media_dir, stt=_FakeStt(), vision=_BrokenVision())
+    worker.run_once()
+
+    updated = worker.process_pending()
+
+    assert updated == sum(1 for e in bridge.events if e.modality == "audio")
+    assert store.get_message("evt-004")["processed"] == 0
+    assert store.get_message("evt-005")["processed"] == 1  # the voice note queued behind it
+
+
+@pytest.mark.parametrize(("status", "calls"), [(None, 3), (401, 1), (529, 3), (400, 5)])
+def test_an_outage_stops_a_pass_early_but_rejected_rows_are_all_tried(
+    bridge: FakeBridge, store: Store, media_dir: Path, status: int | None, calls: int
+) -> None:
+    class _FailingVision:
+        calls = 0
+
+        def caption(self, image_bytes: bytes, context: str) -> Caption:
+            self.calls += 1
+            raise _ApiError(status, f"status {status}")
+
+    blob = media_dir.parent / "blob"
+    blob.write_bytes(b"not really media")
+    for i, modality in enumerate(["image"] * 5 + ["audio"]):
+        store.upsert_message(
+            Message(
+                id=f"p{i}",
+                chat_id="chat_alice",
+                sender_id="alice",
+                ts=1751871600 + i,
+                direction="in",
+                modality=modality,
+                content_text="[pending]",
+                media_path=str(blob),
+            )
+        )
+    vision = _FailingVision()
+    worker = _worker(bridge, store, media_dir, stt=_FakeStt(), vision=vision)
+
+    assert worker.process_pending() == 1  # the voice note behind the images
+    assert vision.calls == calls

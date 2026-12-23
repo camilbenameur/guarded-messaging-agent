@@ -15,6 +15,7 @@ import pytest
 from shared.bridge import SendNotDelivered
 from shared.fake_bridge import FakeBridge
 from shared.store import Message, Store
+from shared.telethon_bridge import BridgeAuthError, BridgeRateLimited, BridgeSendNotDelivered
 
 from mcp_server.gate import KILL_SWITCH_ENV, SendGate
 
@@ -286,6 +287,53 @@ def test_failed_release_leaves_the_row_pending_and_is_audited(store: Store) -> N
     assert row is not None and row["status"] == "pending"
     failed = [r for r in store.list_audit(chat_id="chat-1") if r["action"] == "send_failed"]
     assert len(failed) == 1 and "offline" in failed[0]["payload"]["reason"]
+
+
+class _DeliversThenRaises:
+    def __init__(self, error: Exception) -> None:
+        self.error = error
+
+    def send_text(self, chat_id: str, text: str) -> str:
+        raise self.error
+
+
+@pytest.mark.parametrize(
+    ("error", "unknown"),
+    [
+        (ConnectionError("lost after send"), True),
+        (AttributeError("no date on the reply"), True),
+        (BridgeSendNotDelivered("chat_id must be numeric"), False),
+        (BridgeAuthError("no session"), False),
+        (BridgeRateLimited(60), False),
+    ],
+)
+def test_an_error_that_may_follow_delivery_says_delivery_is_unknown(
+    store: Store, error: Exception, unknown: bool
+) -> None:
+    gate = SendGate(store, bridge=_DeliversThenRaises(error), clock=lambda: float(BASE_TS + 1000))
+    store.set_policy("chat-1", auto_policy())
+    first = gate.request_send("chat-1", "see you")  # auto pass, the bridge raises
+    assert first.queue_id is not None
+    assert first.status == ("denied" if unknown else "queued")
+    assert ("may have been delivered" in first.reason) is unknown, first.reason
+    released = gate.approve(first.queue_id)
+    assert released.status == "denied"
+    row = store.get_queued_send(first.queue_id)
+    assert row is not None and row["status"] == ("sending" if unknown else "pending")
+
+
+def test_a_failed_release_keeps_the_delivery_warning_on_the_row_once(store: Store) -> None:
+    bridge = _DeliversThenRaises(ConnectionError("lost after send"))
+    gate = SendGate(store, bridge=bridge, clock=lambda: float(BASE_TS + 1000))
+    queued = gate.request_send("chat-1", "see you")  # no policy: queued, bridge not called
+    assert queued.queue_id is not None
+    first = gate.approve(queued.queue_id)
+    assert "may have been delivered" in first.reason
+    assert gate.approve(queued.queue_id).status == "denied"  # never offered again
+
+    row = store.get_queued_send(queued.queue_id)
+    assert row is not None and row["status"] == "sending"
+    assert row["reason"] == queued.reason
 
 
 def test_approve_and_reject_record_who_acted(gate: SendGate, store: Store) -> None:

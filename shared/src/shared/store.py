@@ -31,9 +31,17 @@ from pathlib import Path
 from typing import Any, Literal
 
 DEFAULT_DB_PATH = "/store/messages.db"
+#: Most rows one message read returns, and widest context radius: these
+#: numbers arrive from a model, and SQLite takes a negative LIMIT as "all".
+MAX_MESSAGE_LIMIT = 200
+MAX_CONTEXT_RADIUS = 50
 
 Direction = Literal["in", "out"]
 Modality = Literal["text", "audio", "image", "doc", "video"]
+
+
+def _clamp(value: int, upper: int) -> int:
+    return max(0, min(value, upper))
 
 
 @dataclass(frozen=True)
@@ -355,7 +363,8 @@ class Store:
         limit: int = 50,
         before_id: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Most recent messages in a chat, newest first. To page back, pass
+        """Most recent messages in a chat, newest first, at most
+        `MAX_MESSAGE_LIMIT`. To page back, pass
         `before_id`, the id of the oldest message already seen; `before` alone
         (exclusive upper bound on `ts`) skips the rest of that second. Both
         together, `before` being the ts of `before_id`, mean the same as
@@ -370,40 +379,46 @@ class Store:
             sql += " AND ts < ?"
             params.append(before)
         if before_id is not None:
-            sql += " AND (ts, rowid) < (SELECT ts, rowid FROM messages WHERE id = ?)"
-            params.append(before_id)
+            sql += (
+                " AND (ts, rowid) < "
+                "(SELECT ts, rowid FROM messages WHERE id = ? AND chat_id = ?)"
+            )
+            params += [before_id, chat_id]
         # Telegram dates are whole seconds: rowid (ingestion order) settles ties.
         sql += " ORDER BY ts DESC, rowid DESC LIMIT ?"
-        params.append(limit)
+        params.append(_clamp(limit, MAX_MESSAGE_LIMIT))
         with self._cursor() as cur:
             rows = cur.execute(sql, params).fetchall()
         return [self._message_row(r) for r in rows]
 
     def get_context(self, message_id: str, radius: int = 3) -> list[dict[str, Any]]:
-        """`radius` messages before and after `message_id` in the same chat,
-        chronologically ordered, including the anchor message itself. Empty
-        list if `message_id` doesn't exist.
+        """`radius` messages (at most `MAX_CONTEXT_RADIUS`) before and after
+        `message_id` in the same chat, chronologically ordered, including the
+        anchor message itself. Empty list if `message_id` doesn't exist.
         """
+        radius = _clamp(radius, MAX_CONTEXT_RADIUS)
         with self._cursor() as cur:
             anchor = cur.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone()
             if anchor is None:
                 return []
-            chat_id, ts = anchor["chat_id"], anchor["ts"]
+            chat_id = anchor["chat_id"]
             before_rows = cur.execute(
                 """
                 SELECT * FROM messages
-                WHERE chat_id = ? AND (ts < ? OR (ts = ? AND id < ?))
-                ORDER BY ts DESC, id DESC LIMIT ?
+                WHERE chat_id = ?
+                  AND (ts, rowid) < (SELECT ts, rowid FROM messages WHERE id = ?)
+                ORDER BY ts DESC, rowid DESC LIMIT ?
                 """,
-                (chat_id, ts, ts, message_id, radius),
+                (chat_id, message_id, radius),
             ).fetchall()
             after_rows = cur.execute(
                 """
                 SELECT * FROM messages
-                WHERE chat_id = ? AND (ts > ? OR (ts = ? AND id > ?))
-                ORDER BY ts ASC, id ASC LIMIT ?
+                WHERE chat_id = ?
+                  AND (ts, rowid) > (SELECT ts, rowid FROM messages WHERE id = ?)
+                ORDER BY ts ASC, rowid ASC LIMIT ?
                 """,
-                (chat_id, ts, ts, message_id, radius),
+                (chat_id, message_id, radius),
             ).fetchall()
         ordered = list(reversed(before_rows)) + [anchor] + list(after_rows)
         return [self._message_row(r) for r in ordered]
@@ -447,7 +462,7 @@ class Store:
             sql += " AND m.chat_id = ?"
             params.append(chat_id)
         sql += " ORDER BY messages_fts.rank LIMIT ?"
-        params.append(limit)
+        params.append(_clamp(limit, MAX_MESSAGE_LIMIT))
         with self._cursor() as cur:
             rows = cur.execute(sql, params).fetchall()
         results = []
@@ -645,6 +660,13 @@ class Store:
         with self._cursor() as cur:
             rows = cur.execute(sql, params).fetchall()
         return [dict(r) for r in rows]
+
+    def count_queued_sends(self, status: str = "pending") -> int:
+        with self._cursor() as cur:
+            row = cur.execute(
+                "SELECT COUNT(*) FROM send_queue WHERE status = ?", (status,)
+            ).fetchone()
+        return row[0]
 
     def claim_queued_send(self, queue_id: int) -> bool:
         """Atomically move one row `pending` -> `sending`. Exactly one caller

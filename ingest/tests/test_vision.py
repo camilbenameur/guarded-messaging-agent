@@ -363,6 +363,33 @@ def test_claude_vision_reads_model_from_caption_model_env(monkeypatch: pytest.Mo
     assert fake_client.messages.calls[0]["model"] == "claude-sonnet-5"
 
 
+@pytest.mark.parametrize(
+    ("model", "thinking", "tool_choice"),
+    [
+        ("claude-haiku-4-5", "disabled", "tool"),
+        ("claude-sonnet-5-5", None, "auto"),
+        ("claude-opus-5-6", None, "auto"),
+        ("claude-fable-5-1", None, "auto"),
+        ("", "disabled", "tool"),  # CAPTION_MODEL= left empty means the default
+    ],
+)
+def test_claude_vision_sends_only_what_the_overridden_model_accepts(
+    monkeypatch: pytest.MonkeyPatch, model: str, thinking: str | None, tool_choice: str
+) -> None:
+    monkeypatch.setenv("CAPTION_MODEL", model)
+    tool_block = _FakeToolUseBlock(
+        "report_caption", {"description": "x", "visible_text": "", "confidence": 0.5}
+    )
+    fake_client = _FakeAnthropicClient(_FakeResponse(content=[tool_block]))
+
+    ClaudeVision(client=fake_client).caption(GRADIENT_BYTES, context="")
+
+    kwargs = fake_client.messages.calls[0]
+    assert kwargs["model"] == (model or "claude-sonnet-5")
+    assert (kwargs.get("thinking") or {}).get("type") == thinking
+    assert kwargs["tool_choice"]["type"] == tool_choice
+
+
 def test_claude_vision_downsamples_large_images_before_send() -> None:
     buf = io.BytesIO()
     Image.new("RGB", (2000, 1000), color=(10, 20, 30)).save(buf, format="PNG")
