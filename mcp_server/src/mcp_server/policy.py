@@ -238,6 +238,26 @@ def evaluate(policy: Any, context: SendContext) -> Decision:
         return Decision("deny", f"malformed policy ({type(exc).__name__}) — failing closed")
 
 
+def _section(parent: dict[str, Any], key: str) -> dict[str, Any]:
+    """A policy object: absent or null is empty, any other non-object is malformed."""
+    value = parent.get(key)
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise TypeError(f"{key} must be an object")
+    return value
+
+
+def _flag(parent: dict[str, Any], key: str) -> bool:
+    """A policy switch: absent or null is off, any other non-boolean is malformed."""
+    value = parent.get(key)
+    if value is None:
+        return False
+    if not isinstance(value, bool):
+        raise TypeError(f"{key} must be true or false")
+    return value
+
+
 def _evaluate(policy: Any, context: SendContext) -> Decision:
     """Map one send request onto allow | queue | deny (see module docstring).
 
@@ -266,16 +286,16 @@ def _evaluate(policy: Any, context: SendContext) -> Decision:
         return Decision("queue", "policy mode is assisted — every send requires human approval")
 
     # mode == MODE_AUTO (auto-validated): auto only if *all* conditions hold.
-    auto_reply = policy.get("auto_reply") or {}
-    if not auto_reply.get("enabled", False):
+    auto_reply = _section(policy, "auto_reply")
+    if not _flag(auto_reply, "enabled"):
         return Decision("queue", "auto_reply.enabled is false — queued for human approval")
 
     # Every rule below runs only if the policy asks for it, so the allow reason
     # lists the checks that really ran instead of claiming all of them did.
     ran: list[str] = []
 
-    never_when = auto_reply.get("never_when") or {}
-    if never_when.get("contains_money_or_credentials"):
+    never_when = _section(auto_reply, "never_when")
+    if _flag(never_when, "contains_money_or_credentials"):
         ran.append("money/credentials content")
         hit = contains_money_or_credentials(context.text)
         if hit is not None:
@@ -284,11 +304,11 @@ def _evaluate(policy: Any, context: SendContext) -> Decision:
                 f"never_when: content matches money/credentials heuristic ({hit}) — "
                 "auto blocked, human approval required",
             )
-    if never_when.get("is_group"):
+    if _flag(never_when, "is_group"):
         ran.append("group chat")
         if context.is_group:
             return Decision("queue", "never_when: group chat — auto-reply blocked")
-    if never_when.get("first_message_from_contact"):
+    if _flag(never_when, "first_message_from_contact"):
         ran.append("first contact")
         if context.is_first_contact:
             return Decision(
@@ -296,7 +316,7 @@ def _evaluate(policy: Any, context: SendContext) -> Decision:
                 "never_when: first contact (no prior history with this chat) — auto blocked",
             )
 
-    allow_when = auto_reply.get("allow_when") or {}
+    allow_when = _section(auto_reply, "allow_when")
     sender_in = allow_when.get("sender_in")
     if sender_in is not None:
         ran.append("allowlist")
@@ -324,7 +344,7 @@ def _evaluate(policy: Any, context: SendContext) -> Decision:
                 f"allow_when: confidence {context.confidence!r} below minimum "
                 f"{confidence_min} — queued",
             )
-    if allow_when.get("business_hours_only"):
+    if _flag(allow_when, "business_hours_only"):
         ran.append("business hours")
         now = time.time() if context.now is None else context.now
         hour = time.gmtime(now).tm_hour
@@ -334,7 +354,7 @@ def _evaluate(policy: Any, context: SendContext) -> Decision:
                 f"allow_when: outside business hours ({hour:02d}h UTC) — queued",
             )
 
-    rate_limit = policy.get("rate_limit") or {}
+    rate_limit = _section(policy, "rate_limit")
     max_auto = rate_limit.get("max_auto_per_hour")
     if max_auto is not None:
         ran.append("rate limit")
