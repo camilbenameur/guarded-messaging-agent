@@ -21,7 +21,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from shared.fake_bridge import FakeBridge
 from shared.store import Message, Store
 
-from mcp_server.draft_client import MockDraft
+from mcp_server.draft_client import IncompleteAnswer, MockDraft
 from mcp_server.gate import KILL_SWITCH_ENV
 from mcp_server.server import create_mcp_server
 
@@ -185,6 +185,17 @@ def test_propose_tools_hand_the_model_the_latest_messages_oldest_first(store: St
     call(mcp, "analyze_conversation", chat_id="chat-1", limit=3)
     call(mcp, "summarize_chat", chat_id="chat-1", limit=3)
     assert draft.threads == [["m5", "m6", "m7"]] * 3
+
+
+def test_an_unfinished_answer_fails_the_tool_and_is_not_audited(store: Store) -> None:
+    class Cut(MockDraft):
+        def draft_reply(self, thread, instructions):
+            raise IncompleteAnswer("stop_reason=max_tokens")
+
+    with pytest.raises(ToolError, match="max_tokens"):
+        mcp = create_mcp_server(store, Cut(), None)
+        call(mcp, "draft_reply", chat_id="chat-1", instructions="x")
+    assert store.list_audit(chat_id="chat-1") == []
 
 
 # -- read tools: every argument is honoured -------------------------------------------

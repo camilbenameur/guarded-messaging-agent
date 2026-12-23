@@ -29,7 +29,12 @@ from datetime import UTC, datetime
 from typing import Any, Protocol
 
 DEFAULT_DRAFT_MODEL = "claude-opus-4-8"
-_DEFAULT_MAX_TOKENS = 1024
+# Adaptive thinking counts against this limit, so it is well above the answer's size.
+_DEFAULT_MAX_TOKENS = 4096
+
+
+class IncompleteAnswer(RuntimeError):
+    """The model stopped before finishing: a cut or empty text is not an answer."""
 
 
 @dataclass(frozen=True)
@@ -176,13 +181,21 @@ class ClaudeDraft:
         return Analysis(text=self._complete(system, user_content))
 
     def _complete(self, system: str, user_content: str) -> str:
-        response = self._client.messages.create(
-            model=self._model,
-            max_tokens=self._max_tokens,
-            thinking={"type": "adaptive"},
-            system=system,
-            messages=[{"role": "user", "content": user_content}],
-        )
+        for max_tokens in (self._max_tokens, 2 * self._max_tokens):  # one retry if cut
+            response = self._client.messages.create(
+                model=self._model,
+                max_tokens=max_tokens,
+                thinking={"type": "adaptive"},
+                system=system,
+                messages=[{"role": "user", "content": user_content}],
+            )
+            stop_reason = getattr(response, "stop_reason", None)
+            if stop_reason != "max_tokens":
+                break
+        if stop_reason in ("max_tokens", "refusal"):
+            raise IncompleteAnswer(
+                f"the model gave no complete answer (stop_reason={stop_reason})"
+            )
         for block in response.content:
             if block.type == "text":
                 return block.text

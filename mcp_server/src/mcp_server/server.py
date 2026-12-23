@@ -28,6 +28,8 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
@@ -40,13 +42,22 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from mcp_server.draft_client import DraftClient, build_default_draft_client
+from mcp_server.draft_client import DraftClient, IncompleteAnswer, build_default_draft_client
 from mcp_server.gate import SendGate
 
 logger = logging.getLogger(__name__)
 
 SERVER_NAME = "messaging-agent-mcp"
 STREAMABLE_HTTP_PATH = "/mcp"
+
+
+@contextmanager
+def _incomplete_is_a_tool_error() -> Iterator[None]:
+    """Show the client why there is no text (the SDK hides other exceptions)."""
+    try:
+        yield
+    except IncompleteAnswer as exc:
+        raise ToolError(str(exc)) from exc
 
 
 def create_mcp_server(
@@ -141,7 +152,8 @@ def create_mcp_server(
         attempt is recorded in the audit log.
         """
         thread = store.list_messages(chat_id, limit=limit)[::-1]  # oldest first
-        draft = draft_client.draft_reply(thread, instructions)
+        with _incomplete_is_a_tool_error():
+            draft = draft_client.draft_reply(thread, instructions)
         store.append_audit(
             "draft", chat_id, {"instructions": instructions, "draft": draft.text}
         )
@@ -155,7 +167,8 @@ def create_mcp_server(
         whether to draft a reply, summarize it, or escalate.
         """
         thread = store.list_messages(chat_id, limit=limit)[::-1]  # oldest first
-        analysis = draft_client.analyze(thread)
+        with _incomplete_is_a_tool_error():
+            analysis = draft_client.analyze(thread)
         store.append_audit("analyze", chat_id, {"analysis": analysis.text})
         return analysis.text
 
@@ -166,7 +179,8 @@ def create_mcp_server(
         re-reading every message from list_messages yourself.
         """
         thread = store.list_messages(chat_id, limit=limit)[::-1]  # oldest first
-        summary = draft_client.summarize(thread)
+        with _incomplete_is_a_tool_error():
+            summary = draft_client.summarize(thread)
         store.append_audit("summarize", chat_id, {"summary": summary.text})
         return summary.text
 

@@ -292,6 +292,17 @@ def test_claude_vision_request_shape_avoids_sampling_params_and_orders_image_fir
     assert content_blocks[0]["source"]["media_type"] == "image/png"
 
 
+def test_a_cut_caption_is_retried_higher_then_marked_truncated() -> None:
+    block = _FakeToolUseBlock("report_caption", {"description": "a screenshot"})
+    fake_client = _FakeAnthropicClient(_FakeResponse(content=[block], stop_reason="max_tokens"))
+
+    result = ClaudeVision(client=fake_client).caption(GRADIENT_BYTES, context="")
+
+    assert result.text == "a screenshot (truncated)"
+    first, second = (call["max_tokens"] for call in fake_client.messages.calls)
+    assert second > first
+
+
 def test_system_prompt_is_the_hardened_one_and_never_carries_context() -> None:
     """The system channel holds only the fixed, hardened instructions. Message
     context is untrusted, so it may appear in the user text block and nowhere
