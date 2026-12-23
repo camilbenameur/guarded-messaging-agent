@@ -47,6 +47,14 @@ logger = logging.getLogger(__name__)
 
 SERVER_NAME = "messaging-agent-mcp"
 STREAMABLE_HTTP_PATH = "/mcp"
+#: Most messages one tool call reads, and widest context radius: these numbers
+#: arrive from a model, and SQLite takes a negative LIMIT as "everything".
+MAX_TOOL_LIMIT = 200
+MAX_TOOL_RADIUS = 50
+
+
+def _clamp_limit(limit: int) -> int:
+    return max(1, min(limit, MAX_TOOL_LIMIT))
 
 
 def create_mcp_server(
@@ -83,7 +91,7 @@ def create_mcp_server(
         from list_chats or a search hit). Pass `before` (a message ts) to page
         further back into history.
         """
-        return store.list_messages(chat_id, before=before, limit=limit)
+        return store.list_messages(chat_id, before=before, limit=_clamp_limit(limit))
 
     @mcp.tool()
     def search_messages(
@@ -95,7 +103,7 @@ def create_mcp_server(
         or scoped to one via `chat_id` — instead of paging through
         list_messages looking for it by hand.
         """
-        return store.search(query, chat_id=chat_id, limit=limit)
+        return store.search(query, chat_id=chat_id, limit=_clamp_limit(limit))
 
     @mcp.tool()
     def get_message_context(message_id: str, radius: int = 3) -> list[dict[str, Any]]:
@@ -104,7 +112,7 @@ def create_mcp_server(
         search_messages or list_messages surfaces a message whose meaning
         depends on what was said around it (e.g. a bare "yes" or "confirmed").
         """
-        return store.get_context(message_id, radius=radius)
+        return store.get_context(message_id, radius=max(0, min(radius, MAX_TOOL_RADIUS)))
 
     @mcp.tool()
     def get_media(message_id: str) -> dict[str, Any]:
@@ -136,7 +144,7 @@ def create_mcp_server(
         is send_message, which is gated). Returns the proposed text only; the
         attempt is recorded in the audit log.
         """
-        thread = store.list_messages(chat_id, limit=limit)
+        thread = store.list_messages(chat_id, limit=_clamp_limit(limit))
         draft = draft_client.draft_reply(thread, instructions)
         store.append_audit(
             "draft", chat_id, {"instructions": instructions, "draft": draft.text}
@@ -150,7 +158,7 @@ def create_mcp_server(
         conversation is going, or whether it needs attention, before deciding
         whether to draft a reply, summarize it, or escalate.
         """
-        thread = store.list_messages(chat_id, limit=limit)
+        thread = store.list_messages(chat_id, limit=_clamp_limit(limit))
         analysis = draft_client.analyze(thread)
         store.append_audit("analyze", chat_id, {"analysis": analysis.text})
         return analysis.text
@@ -161,7 +169,7 @@ def create_mcp_server(
         for "what did I miss" or daily-digest style requests instead of
         re-reading every message from list_messages yourself.
         """
-        thread = store.list_messages(chat_id, limit=limit)
+        thread = store.list_messages(chat_id, limit=_clamp_limit(limit))
         summary = draft_client.summarize(thread)
         store.append_audit("summarize", chat_id, {"summary": summary.text})
         return summary.text
