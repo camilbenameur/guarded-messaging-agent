@@ -38,6 +38,17 @@ class BridgeEvent:
     is_group: bool | None = None
 
 
+class MediaUnavailable(RuntimeError):
+    """`download_media` can never succeed for this ref (message deleted, no
+    downloadable bytes...). The worker stores the message without its media and
+    goes on. Any other exception is treated as temporary and retried.
+    """
+
+
+class MediaTooLarge(MediaUnavailable):
+    """The media is over the transport's size cap."""
+
+
 class Bridge(Protocol):
     """The interface the ingestion worker (and gated send path) code against.
 

@@ -14,6 +14,7 @@ import sqlite3
 from pathlib import Path
 
 import pytest
+from shared.bridge import MediaTooLarge, MediaUnavailable
 from shared.fake_bridge import FakeBridge
 from shared.store import Store
 
@@ -314,6 +315,58 @@ def test_ingest_event_is_idempotent_for_duplicate_event_id(
 
     rows = store.list_messages(event.chat_id, limit=50)
     assert len([m for m in rows if m["id"] == event.id]) == 1
+
+
+# -- media that cannot be downloaded -------------------------------------------
+
+
+def _failing_downloads(bridge: FakeBridge, errors: dict[str, Exception]) -> FakeBridge:
+    real = bridge.download_media
+
+    def download(media_ref: str) -> bytes:
+        if media_ref in errors:
+            raise errors[media_ref]
+        return real(media_ref)
+
+    bridge.download_media = download  # type: ignore[method-assign]
+    return bridge
+
+
+def test_media_that_can_never_be_downloaded_does_not_stop_ingestion(
+    bridge: FakeBridge, store: Store, media_dir: Path
+) -> None:
+    errors = {
+        "audio/fr_meeting.ogg": MediaTooLarge("over the cap"),
+        "images/text_rdv.png": MediaUnavailable("no downloadable media"),
+    }
+    worker = _worker(_failing_downloads(bridge, errors), store, media_dir, stt=_FakeStt())
+
+    assert worker.run_once() == 13
+    worker.process_pending()
+    worker.reprocess("audio")
+    worker.process_pending()
+
+    audio, image = store.get_message("evt-002"), store.get_message("evt-004")
+    assert audio is not None and image is not None
+    assert audio["content_text"] == "[voice note: not downloaded, too large]"
+    assert image["content_text"] == "[image: not downloaded, unavailable]"
+    assert (audio["processed"], audio["media_path"]) == (1, None)
+    assert store.get_cursor(worker.cursor_key) == bridge.events[-1].id
+
+
+def test_a_temporary_download_error_keeps_the_cursor_on_what_was_stored(
+    bridge: FakeBridge, store: Store, media_dir: Path
+) -> None:
+    errors: dict[str, Exception] = {"images/text_rdv.png": ConnectionError("network down")}
+    worker = _worker(_failing_downloads(bridge, errors), store, media_dir)
+
+    with pytest.raises(ConnectionError):
+        worker.run_once()
+    assert store.get_cursor(worker.cursor_key) == "evt-003"
+    assert store.get_message("evt-004") is None
+
+    errors.clear()
+    assert worker.run_once() == 10
 
 
 # -- run_forever ----------------------------------------------------------------

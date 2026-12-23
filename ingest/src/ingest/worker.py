@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
-from shared.bridge import Bridge, BridgeEvent
+from shared.bridge import Bridge, BridgeEvent, MediaTooLarge, MediaUnavailable
 from shared.store import Message, Modality, Store
 
 logger = logging.getLogger(__name__)
@@ -134,7 +134,7 @@ class Worker:
 
     def run_once(self) -> int:
         """Poll the bridge for events after the persisted cursor, route and
-        persist each one, then advance the cursor. Returns the number of
+        persist each one, advancing the cursor after each. Returns the number of
         events ingested (0 if nothing new).
 
         Safe to call repeatedly, including across process restarts: the
@@ -146,8 +146,9 @@ class Worker:
         events = self.bridge.poll(cursor)
         for event in events:
             self._ingest_event(event)
-        if events:
-            self.store.set_cursor(self.cursor_key, events[-1].id)
+            # Saved after each event: a failure further down the batch must not
+            # replay (and re-download) what is already stored.
+            self.store.set_cursor(self.cursor_key, event.id)
         return len(events)
 
     def run_forever(self, interval: float) -> None:
@@ -178,7 +179,16 @@ class Worker:
                 )
             )
         elif event.modality in _DERIVED_MODALITIES:
-            media_path = self._download_media(event)
+            content_text = _PLACEHOLDER_TEXT[event.modality]
+            media_path, processed = None, 0
+            try:
+                media_path = self._download_media(event)
+            except MediaUnavailable as exc:
+                # Retrying cannot help, and raising would stop every chat here.
+                reason = "too large" if isinstance(exc, MediaTooLarge) else "unavailable"
+                content_text = f"{content_text[:-1]}: not downloaded, {reason}]"
+                processed = 1
+                logger.warning("ingest.media_skipped id=%s: %s", event.id, exc)
             self.store.upsert_message(
                 Message(
                     id=event.id,
@@ -187,10 +197,10 @@ class Worker:
                     ts=event.ts,
                     direction=event.direction,
                     modality=event.modality,
-                    content_text=_PLACEHOLDER_TEXT[event.modality],
+                    content_text=content_text,
                     media_path=str(media_path) if media_path is not None else None,
                     media_meta=media_meta,
-                    processed=0,
+                    processed=processed,
                 )
             )
         elif event.modality in _ATTACHMENT_MODALITIES:

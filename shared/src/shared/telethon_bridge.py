@@ -57,7 +57,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from shared.bridge import BridgeEvent
+from shared.bridge import BridgeEvent, MediaTooLarge, MediaUnavailable
 from shared.fake_bridge import UnknownCursorError
 
 try:  # POSIX inter-process lock; absent on Windows (then no lock is taken).
@@ -424,19 +424,19 @@ class TelethonBridge:
 
         msg = await self._retry(get)
         if msg is None:
-            raise BridgeError(f"message {chat_id}.{message_id} not found (deleted?)")
+            raise MediaUnavailable(f"message {chat_id}.{message_id} not found (deleted?)")
         return msg
 
     async def _download(self, client: Any, chat_id: int, message_id: int) -> bytes:
         msg = await self._fetch_message(client, chat_id, message_id)
         size = getattr(_file_obj(msg), "size", None)
         if size is not None and size > self.max_media_bytes:
-            raise BridgeError(
+            raise MediaTooLarge(
                 f"media {chat_id}.{message_id} is {size} bytes, over the {self.max_media_bytes} cap"
             )
         data = await self._retry(lambda: client.download_media(msg, file=bytes))
         if data is None:
-            raise BridgeError(f"message {chat_id}.{message_id} has no downloadable media")
+            raise MediaUnavailable(f"message {chat_id}.{message_id} has no downloadable media")
         return bytes(data)
 
     async def _send(self, client: Any, chat_id: int, text: str) -> str:
