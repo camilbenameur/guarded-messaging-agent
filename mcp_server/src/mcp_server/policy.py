@@ -121,22 +121,25 @@ _IBAN_RE = re.compile(
     r"(?<![A-Za-z0-9])[A-Za-z]{2}\d{2}(?:[ .-]?[A-Za-z0-9]){11,30}(?![A-Za-z0-9])"
 )
 _IBAN_MIN_DIGITS = 8
-# Separators between digits (space, dash, dot, underscore) are dropped before
-# the card check, so "4970.1012-3456 7890" counts as one digit run.
-_DIGIT_SEPARATOR_RE = re.compile(r"(?<=\d)[ .\-_]{1,3}(?=\d)")
-# Card-shaped: 13-19 digits once separators are collapsed. Phone numbers
+# Card-shaped: 13-19 digits, with up to three separators (space, dash, dot,
+# underscore) between two of them. Digits after the 19th do not hide the match,
+# so an expiry or CVC written after a card number does not either. Phone numbers
 # (~10-12 digits) and dates stay below the threshold.
-_CARD_RE = re.compile(r"(?<![\dA-Za-z])\d{13,19}(?![\dA-Za-z])")
-# Currency amounts: symbol-adjacent digits, a currency code, or a currency
-# word / slang ("300 balles") after a number.
+_CARD_RE = re.compile(r"(?<![\dA-Za-z])\d(?:[ .\-_]{0,3}\d){12,18}(?![\dA-Za-z])")
+# Currency amounts: a symbol or currency code next to digits, or a currency word
+# / slang ("300 balles") after a number. A "k" may sit in between ("20k euros").
 _AMOUNT_RE = re.compile(
-    r"(?:[€$£]\s?\d|\d\s?[€$£]"
-    r"|\b\d+(?:[.,]\d+)?\s?(?:EUR|USD|GBP|CHF|euros?|dollars?|bucks?|pounds?|balles?)\b)",
+    r"(?:[€$£]\s?\d|\d\s?(?:k\s?)?[€$£]"
+    r"|\b(?:EUR|USD|GBP|CHF)\s?\d"
+    r"|\b\d+(?:[.,]\d+)?\s?(?:k\s?)?(?:EUR|USD|GBP|CHF|euros?|dollars?|bucks?|pounds?|balles?)\b)",
     re.IGNORECASE,
 )
 # A "code" followed by a short number, with an optional ":" / "is" / "=" between
-# ("code: 604417", "code 1234", "code is 998877").
-_CODE_NUMBER_RE = re.compile(r"\bcode\b\s*(?:[:=#-]|is|est)?\s*\d{4,8}\b")
+# ("code: 604417", "code 1234", "code is 998877"), possibly written in two groups
+# ("code is 123 456").
+_CODE_NUMBER_RE = re.compile(
+    r"\bcode\b\s*(?:[:=#-]|is|est)?\s*(?:\d{4,8}|\d{2,4}[ .\-]\d{2,4})\b"
+)
 _CREDENTIAL_KEYWORDS: tuple[str, ...] = (
     "iban",
     "password",
@@ -210,7 +213,7 @@ def contains_money_or_credentials(text: str) -> str | None:
     text = normalize(text)
     if _looks_like_iban(text):
         return "IBAN-shaped account number"
-    if _CARD_RE.search(_DIGIT_SEPARATOR_RE.sub("", text)):
+    if _CARD_RE.search(text):
         return "card-shaped digit sequence"
     if _AMOUNT_RE.search(text):
         return "currency amount"
