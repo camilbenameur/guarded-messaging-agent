@@ -189,6 +189,22 @@ def test_a_failure_that_proves_nothing_left_keeps_the_send_releasable(
     assert client.sent == [(42, "hello")]
 
 
+def test_auto_send_does_not_sleep_on_a_long_flood_wait(store, client):
+    sleeps = []
+
+    async def sleep(seconds):
+        sleeps.append(seconds)
+
+    bridge = TelethonBridge(1, "h", "x", client_factory=lambda: client, sleep=sleep)
+    client.flood = {"send_message": [600]}
+    store.set_policy("42", auto_policy())
+
+    res = make_gate(store, bridge).request_send("42", "ok")
+
+    assert res.status == "queued" and "BridgeRateLimited" in res.reason
+    assert sleeps == [] and client.sent == []
+
+
 def test_auto_send_is_queued_when_the_session_stays_busy(store, client, tmp_path):
     """The worker holds the session lock for as long as a flood wait lasts."""
     fcntl = pytest.importorskip("fcntl")

@@ -17,7 +17,8 @@ Design points
   session at the same time. Pass `keep_connected=True` to hold the connection.
   A send waits at most `send_wait` seconds for it and then raises `BridgeBusy`:
   the holder may be sleeping on a flood wait, and the send gate decided on the
-  policy of the moment.
+  policy of the moment. For the same reason a send that is itself told to wait
+  longer than `send_wait` raises `BridgeRateLimited` instead of sleeping.
 - **Time limits per request.** `connect` and each request give up after
   `request_timeout` seconds (`download_timeout` for a media download) with
   `TimeoutError`, and the client is disconnected. No limit covers a whole
@@ -423,8 +424,11 @@ class TelethonBridge:
             if lock is not None:
                 lock.close()  # releases the flock
 
-    async def _retry(self, factory: Callable[[], Awaitable[Any]]) -> Any:
+    async def _retry(
+        self, factory: Callable[[], Awaitable[Any]], max_wait: float | None = None
+    ) -> Any:
         flood = _flood_error_type()
+        limit = self.max_flood_wait if max_wait is None else min(max_wait, self.max_flood_wait)
         attempt = 0
         while True:
             try:
@@ -432,7 +436,7 @@ class TelethonBridge:
             except flood as exc:
                 wait = float(getattr(exc, "seconds", 0)) + 1.0
                 attempt += 1
-                if wait > self.max_flood_wait or attempt > self.max_flood_retries:
+                if wait > limit or attempt > self.max_flood_retries:
                     raise BridgeRateLimited(wait) from exc
                 logger.warning("telegram.flood_wait", extra={"seconds": wait, "attempt": attempt})
                 await self._sleep(wait)
@@ -576,5 +580,6 @@ class TelethonBridge:
             requested.set()
             return await self._limit(client.send_message(entity, text, link_preview=False))
 
-        sent = await self._retry(send)  # a flood-wait means "not sent", so retrying is safe
+        # A flood-wait means "not sent", so retrying is safe; a long one is not slept on.
+        sent = await self._retry(send, self.send_wait)
         return make_event_id(_msg_ts(sent), str(chat_id), int(sent.id))
