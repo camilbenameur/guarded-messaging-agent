@@ -40,8 +40,9 @@ Design points
 - **First run does not backfill the whole account.** With no cursor it looks back
   `backfill_days` (default 7) and at most `per_chat_limit` messages per chat.
 
-Event mapping: text -> `text`; voice note -> `audio`; photo -> `image`; video,
-video note, GIF -> `video`; any other file -> `doc`. A caption goes in
+Event mapping: text (with or without a link preview) -> `text`; voice note ->
+`audio`; photo -> `image`; video, video note, GIF -> `video`; any other file ->
+`doc`. A caption goes in
 `media_meta["caption"]`. Service messages and unsupported content (polls,
 locations...) are skipped. Own messages have `sender_id == "me"` and direction
 `out`. Broadcast channels are skipped unless `include_channels=True`.
@@ -140,6 +141,25 @@ def message_to_event(
     f = _file_obj(msg)
     ref = f"{chat_id}.{msg.id}"
 
+    def text_event() -> BridgeEvent:
+        return BridgeEvent(
+            id=make_event_id(ts, chat_id, msg.id),
+            chat_id=chat_id,
+            sender_id=sender,
+            ts=ts,
+            direction="out" if out else "in",
+            modality="text",
+            text=text,
+            media_ref=None,
+            media_meta={},
+            is_group=is_group,
+        )
+
+    # A link preview lends the message a photo or document (`msg.photo` returns
+    # it). What the sender typed is the message, so it stays a text.
+    if text and getattr(msg, "web_preview", None):
+        return text_event()
+
     def meta(**extra: Any) -> dict:
         d: dict[str, Any] = {}
         if f is not None:
@@ -169,18 +189,7 @@ def message_to_event(
     elif getattr(msg, "document", None):
         modality, m = "doc", meta(filename=getattr(f, "name", None))
     elif text:
-        return BridgeEvent(
-            id=make_event_id(ts, chat_id, msg.id),
-            chat_id=chat_id,
-            sender_id=sender,
-            ts=ts,
-            direction="out" if out else "in",
-            modality="text",
-            text=text,
-            media_ref=None,
-            media_meta={},
-            is_group=is_group,
-        )
+        return text_event()
     else:
         return None  # poll, location, contact, empty...
     return BridgeEvent(

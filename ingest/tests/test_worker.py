@@ -266,6 +266,35 @@ def test_doc_and_video_routing(tmp_path: Path, store: Store) -> None:
     assert video_msg["processed"] == 1
 
 
+def test_media_captions_are_searchable_before_and_after_derivation(
+    tmp_path: Path, store: Store
+) -> None:
+    media = {"audio": "alpha", "image": "bravo", "doc": "charlie", "video": "delta"}
+    scenario = [
+        {
+            "id": f"evt-{modality}",
+            "chat_id": "chat_x",
+            "sender_id": "x",
+            "ts": 1_700_000_000 + n,
+            "direction": "in",
+            "modality": modality,
+            "media_ref": "blob" if modality in ("audio", "image") else None,
+            "media_meta": {"caption": word},
+        }
+        for n, (modality, word) in enumerate(media.items())
+    ]
+    (tmp_path / "blob").write_bytes(b"x")
+    path = tmp_path / "scenario.json"
+    path.write_text(json.dumps(scenario), encoding="utf-8")
+    worker = _worker(FakeBridge(path), store, tmp_path / "m", stt=_FakeStt(), vision=_FakeVision())
+
+    worker.run_once()
+    assert all(store.search(word) for word in media.values())
+    worker.process_pending()
+    assert all(store.search(word) for word in media.values())
+    assert store.search("description") and store.search("transcript")
+
+
 # -- cursor resume / idempotent re-ingest --------------------------------------
 
 
