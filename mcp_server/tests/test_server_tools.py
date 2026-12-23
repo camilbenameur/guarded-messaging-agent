@@ -158,6 +158,35 @@ def test_propose_tools_write_one_audit_row_and_send_nothing(
     assert bridge.outbox == [] and store.list_queued_sends() == []
 
 
+class _RecordingDraft(MockDraft):
+    def __init__(self) -> None:
+        self.threads: list[list[str]] = []
+
+    def _record(self, thread: list[dict[str, Any]]) -> None:
+        self.threads.append([m["id"] for m in thread])
+
+    def draft_reply(self, thread, instructions):
+        self._record(thread)
+        return super().draft_reply(thread, instructions)
+
+    def analyze(self, thread):
+        self._record(thread)
+        return super().analyze(thread)
+
+    def summarize(self, thread):
+        self._record(thread)
+        return super().summarize(thread)
+
+
+def test_propose_tools_hand_the_model_the_latest_messages_oldest_first(store: Store) -> None:
+    draft = _RecordingDraft()
+    mcp = create_mcp_server(store, draft, None)
+    call(mcp, "draft_reply", chat_id="chat-1", instructions="x", limit=3)
+    call(mcp, "analyze_conversation", chat_id="chat-1", limit=3)
+    call(mcp, "summarize_chat", chat_id="chat-1", limit=3)
+    assert draft.threads == [["m5", "m6", "m7"]] * 3
+
+
 # -- read tools: every argument is honoured -------------------------------------------
 
 

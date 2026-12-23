@@ -359,7 +359,8 @@ class Store:
         if before is not None:
             sql += " AND ts < ?"
             params.append(before)
-        sql += " ORDER BY ts DESC LIMIT ?"
+        # Telegram dates are whole seconds: rowid (ingestion order) settles ties.
+        sql += " ORDER BY ts DESC, rowid DESC LIMIT ?"
         params.append(limit)
         with self._cursor() as cur:
             rows = cur.execute(sql, params).fetchall()

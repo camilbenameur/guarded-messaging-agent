@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any, Protocol
 
 DEFAULT_DRAFT_MODEL = "claude-opus-4-8"
@@ -79,6 +80,16 @@ def _defang(value: Any) -> str:
     return str(value).replace("<", "&lt;").replace(">", "&gt;")
 
 
+def _date(ts: Any) -> Any:
+    """Epoch seconds as an ISO 8601 UTC date, which a model can read; anything
+    else is returned unchanged.
+    """
+    try:
+        return datetime.fromtimestamp(ts, UTC).isoformat()
+    except (TypeError, ValueError, OverflowError, OSError):
+        return ts
+
+
 def _render_thread(thread: list[dict[str, Any]]) -> str:
     """Render message rows as plain lines, with `<` and `>` escaped (see
     `_defang`). This text is ONLY ever placed inside the untrusted block built
@@ -88,7 +99,7 @@ def _render_thread(thread: list[dict[str, Any]]) -> str:
         return "(no messages)"
     lines = []
     for message in thread:
-        ts = message.get("ts")
+        ts = _date(message.get("ts"))
         sender = message.get("sender_id")
         direction = message.get("direction")
         text = message.get("content_text")
