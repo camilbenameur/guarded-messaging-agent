@@ -48,8 +48,9 @@ Design points
 - **First run does not backfill the whole account.** With no cursor it looks back
   `backfill_days` (default 7) and at most `per_chat_limit` messages per chat.
 
-Event mapping: text -> `text`; voice note -> `audio`; photo -> `image`; video,
-video note, GIF -> `video`; any other file -> `doc`. A caption goes in
+Event mapping: text (with or without a link preview) -> `text`; voice note ->
+`audio`; photo -> `image`; video, video note, GIF -> `video`; any other file ->
+`doc`. A caption goes in
 `media_meta["caption"]`. Service messages and unsupported content (polls,
 locations...) are skipped. Own messages have `sender_id == "me"` and direction
 `out`. Broadcast channels are skipped unless `include_channels=True`.
@@ -177,6 +178,25 @@ def message_to_event(
     f = _file_obj(msg)
     ref = f"{chat_id}.{msg.id}"
 
+    def text_event() -> BridgeEvent:
+        return BridgeEvent(
+            id=make_event_id(ts, chat_id, msg.id),
+            chat_id=chat_id,
+            sender_id=sender,
+            ts=ts,
+            direction="out" if out else "in",
+            modality="text",
+            text=text,
+            media_ref=None,
+            media_meta={},
+            is_group=is_group,
+        )
+
+    # A link preview lends the message a photo or document (`msg.photo` returns
+    # it). What the sender typed is the message, so it stays a text.
+    if text and getattr(msg, "web_preview", None):
+        return text_event()
+
     def meta(**extra: Any) -> dict:
         d: dict[str, Any] = {}
         if f is not None:
@@ -206,18 +226,7 @@ def message_to_event(
     elif getattr(msg, "document", None):
         modality, m = "doc", meta(filename=getattr(f, "name", None))
     elif text:
-        return BridgeEvent(
-            id=make_event_id(ts, chat_id, msg.id),
-            chat_id=chat_id,
-            sender_id=sender,
-            ts=ts,
-            direction="out" if out else "in",
-            modality="text",
-            text=text,
-            media_ref=None,
-            media_meta={},
-            is_group=is_group,
-        )
+        return text_event()
     else:
         return None  # poll, location, contact, empty...
     return BridgeEvent(
@@ -511,27 +520,32 @@ class TelethonBridge:
             ) -> tuple[list[tuple[Key, BridgeEvent]], Key | None]:
                 """The chat's new events, and the last key read if more may follow.
 
-                A page stops at `per_chat_limit` messages, but not before it holds
-                an event: service and unsupported messages give none, so a page
-                made only of them would never move the cursor. Reading past a page
-                like that pauses a second per page, since Telethon does not pace it.
+                Only new events count toward `per_chat_limit`: service and
+                unsupported messages give none, and a run of them must not hold
+                the cursor back. `wait_time=0`: without a `limit`, Telethon would
+                sleep 1 s between requests with the session lock held. A page
+                that gave no event is followed by a pause of our own.
                 """
                 events: list[tuple[Key, BridgeEvent]] = []
-                read = 0
+                read = before_page = 0
                 messages = client.iter_messages(
                     entity, offset_date=offset, reverse=True, limit=None, wait_time=0
                 )
                 async for msg in self._each(messages):
                     read += 1
                     key: Key = (_msg_ts(msg), chat_id, int(msg.id))
+                    if key[0] > newest:  # the rest is for the next poll
+                        break
                     if cursor is None or key > cursor:
                         ev = message_to_event(msg, chat_id, is_group=is_group)
                         if ev is not None:
                             events.append((key, ev))
-                    if events and read >= self.per_chat_limit:
-                        return events, key
-                    if read % self.per_chat_limit == 0:  # a whole page with nothing in it
-                        await self._sleep(1.0)
+                            if len(events) >= self.per_chat_limit:
+                                return events, key
+                    if read % self.per_chat_limit == 0:
+                        if len(events) == before_page:
+                            await self._sleep(1.0)
+                        before_page = len(events)
                 return events, None  # read to the end: nothing to hold the others back for
 
             events, last_seen = await self._retry(fetch)
@@ -539,7 +553,7 @@ class TelethonBridge:
             if last_seen is not None:
                 horizon = last_seen if horizon is None else min(horizon, last_seen)
 
-        collected = sorted((kv for kv in collected if kv[0][0] <= newest), key=lambda kv: kv[0])
+        collected = sorted(collected, key=lambda kv: kv[0])
         if horizon is not None:  # a limited chat may have more: don't skip past its tail
             collected = [kv for kv in collected if kv[0] <= horizon]
         return [ev for _, ev in collected[: self.max_events]]

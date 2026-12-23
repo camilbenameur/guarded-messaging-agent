@@ -25,10 +25,16 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any, Protocol
 
 DEFAULT_DRAFT_MODEL = "claude-opus-4-8"
-_DEFAULT_MAX_TOKENS = 1024
+# Adaptive thinking counts against this limit, so it is well above the answer's size.
+_DEFAULT_MAX_TOKENS = 4096
+
+
+class IncompleteAnswer(RuntimeError):
+    """The model stopped before finishing: a cut or empty text is not an answer."""
 
 
 @dataclass(frozen=True)
@@ -79,6 +85,16 @@ def _defang(value: Any) -> str:
     return str(value).replace("<", "&lt;").replace(">", "&gt;")
 
 
+def _date(ts: Any) -> Any:
+    """Epoch seconds as an ISO 8601 UTC date, which a model can read; anything
+    else is returned unchanged.
+    """
+    try:
+        return datetime.fromtimestamp(ts, UTC).isoformat()
+    except (TypeError, ValueError, OverflowError, OSError):
+        return ts
+
+
 def _render_thread(thread: list[dict[str, Any]]) -> str:
     """Render message rows as plain lines, with `<` and `>` escaped (see
     `_defang`). This text is ONLY ever placed inside the untrusted block built
@@ -88,7 +104,7 @@ def _render_thread(thread: list[dict[str, Any]]) -> str:
         return "(no messages)"
     lines = []
     for message in thread:
-        ts = message.get("ts")
+        ts = _date(message.get("ts"))
         sender = message.get("sender_id")
         direction = message.get("direction")
         text = message.get("content_text")
@@ -165,13 +181,21 @@ class ClaudeDraft:
         return Analysis(text=self._complete(system, user_content))
 
     def _complete(self, system: str, user_content: str) -> str:
-        response = self._client.messages.create(
-            model=self._model,
-            max_tokens=self._max_tokens,
-            thinking={"type": "adaptive"},
-            system=system,
-            messages=[{"role": "user", "content": user_content}],
-        )
+        for max_tokens in (self._max_tokens, 2 * self._max_tokens):  # one retry if cut
+            response = self._client.messages.create(
+                model=self._model,
+                max_tokens=max_tokens,
+                thinking={"type": "adaptive"},
+                system=system,
+                messages=[{"role": "user", "content": user_content}],
+            )
+            stop_reason = getattr(response, "stop_reason", None)
+            if stop_reason != "max_tokens":
+                break
+        if stop_reason in ("max_tokens", "refusal"):
+            raise IncompleteAnswer(
+                f"the model gave no complete answer (stop_reason={stop_reason})"
+            )
         for block in response.content:
             if block.type == "text":
                 return block.text

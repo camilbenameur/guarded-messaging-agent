@@ -28,6 +28,8 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
@@ -40,13 +42,22 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from mcp_server.draft_client import DraftClient, build_default_draft_client
+from mcp_server.draft_client import DraftClient, IncompleteAnswer, build_default_draft_client
 from mcp_server.gate import SendGate
 
 logger = logging.getLogger(__name__)
 
 SERVER_NAME = "messaging-agent-mcp"
 STREAMABLE_HTTP_PATH = "/mcp"
+
+
+@contextmanager
+def _incomplete_is_a_tool_error() -> Iterator[None]:
+    """Show the client why there is no text (the SDK hides other exceptions)."""
+    try:
+        yield
+    except IncompleteAnswer as exc:
+        raise ToolError(str(exc)) from exc
 
 
 def create_mcp_server(
@@ -76,14 +87,18 @@ def create_mcp_server(
 
     @mcp.tool()
     def list_messages(
-        chat_id: str, before: int | None = None, limit: int = 50
+        chat_id: str,
+        before: int | None = None,
+        limit: int = 50,
+        before_id: str | None = None,
     ) -> list[dict[str, Any]]:
         """Fetch the most recent messages in one chat, newest first. Call this
         to read/catch up on a conversation once you have its chat_id (e.g.
-        from list_chats or a search hit). Pass `before` (a message ts) to page
-        further back into history.
+        from list_chats or a search hit). To page further back into history,
+        pass `before_id`, the id of the oldest message you got. `before` (a
+        ts) jumps to messages older than that second.
         """
-        return store.list_messages(chat_id, before=before, limit=limit)
+        return store.list_messages(chat_id, before=before, limit=limit, before_id=before_id)
 
     @mcp.tool()
     def search_messages(
@@ -136,8 +151,9 @@ def create_mcp_server(
         is send_message, which is gated). Returns the proposed text only; the
         attempt is recorded in the audit log.
         """
-        thread = store.list_messages(chat_id, limit=limit)
-        draft = draft_client.draft_reply(thread, instructions)
+        thread = store.list_messages(chat_id, limit=limit)[::-1]  # oldest first
+        with _incomplete_is_a_tool_error():
+            draft = draft_client.draft_reply(thread, instructions)
         store.append_audit(
             "draft", chat_id, {"instructions": instructions, "draft": draft.text}
         )
@@ -150,8 +166,9 @@ def create_mcp_server(
         conversation is going, or whether it needs attention, before deciding
         whether to draft a reply, summarize it, or escalate.
         """
-        thread = store.list_messages(chat_id, limit=limit)
-        analysis = draft_client.analyze(thread)
+        thread = store.list_messages(chat_id, limit=limit)[::-1]  # oldest first
+        with _incomplete_is_a_tool_error():
+            analysis = draft_client.analyze(thread)
         store.append_audit("analyze", chat_id, {"analysis": analysis.text})
         return analysis.text
 
@@ -161,8 +178,9 @@ def create_mcp_server(
         for "what did I miss" or daily-digest style requests instead of
         re-reading every message from list_messages yourself.
         """
-        thread = store.list_messages(chat_id, limit=limit)
-        summary = draft_client.summarize(thread)
+        thread = store.list_messages(chat_id, limit=limit)[::-1]  # oldest first
+        with _incomplete_is_a_tool_error():
+            summary = draft_client.summarize(thread)
         store.append_audit("summarize", chat_id, {"summary": summary.text})
         return summary.text
 

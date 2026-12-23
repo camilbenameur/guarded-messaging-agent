@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
-from shared.bridge import BridgeEvent
+from shared.bridge import BridgeEvent, MediaUnavailable
 from shared.fake_bridge import UnknownCursorError
 from shared.fake_telethon import FakeChat, FakeMessage, FakeTelegramClient, file_info
 from shared.telethon_bridge import (
@@ -15,6 +16,7 @@ from shared.telethon_bridge import (
     BridgeRateLimited,
     TelethonBridge,
     make_event_id,
+    message_to_event,
     parse_event_id,
 )
 
@@ -146,6 +148,28 @@ def test_other_media_become_doc_and_video():
     assert events[0].media_meta["filename"] == "a.pdf"
 
 
+def test_a_text_with_a_link_preview_stays_a_text():
+    types = pytest.importorskip("telethon.tl.types")
+    photo = types.Photo(
+        id=1, access_hash=0, file_reference=b"", date=None, dc_id=1,
+        sizes=[types.PhotoSize(type="x", w=10, h=10, size=1)],
+    )
+    page = types.WebPage(
+        id=1, url="https://example.com", display_url="example.com", hash=0, photo=photo
+    )
+    msg = types.Message(
+        id=3,
+        peer_id=types.PeerUser(42),
+        date=datetime.fromtimestamp(T0, UTC),
+        message="Contract here: https://example.com",
+        media=types.MessageMediaWebPage(webpage=page),
+    )
+    assert msg.photo is photo  # what made it look like an image
+    ev = message_to_event(msg, "42")
+    assert ev is not None
+    assert (ev.modality, ev.text, ev.media_ref) == ("text", msg.message, None)
+
+
 def test_include_channels_flag():
     client = FakeTelegramClient(scenario_chats())
     events = make_bridge(client, include_channels=True)[0].poll(None)
@@ -199,6 +223,38 @@ def test_per_chat_limit_never_skips_a_chats_tail():
     assert seen == [f"b{i}" for i in range(1, 11)] + ["q"]
 
 
+def test_a_full_page_of_skipped_messages_does_not_freeze_polling():
+    skipped = [FakeMessage(i, T0 + i) for i in range(1, 201)]  # dice, polls, joins...
+    busy = FakeChat(1, [*skipped, FakeMessage(201, T0 + 201, "after the run")])
+    quiet = FakeChat(2, [FakeMessage(1, T0, "first"), FakeMessage(2, T0 + 500, "later")])
+    bridge, _ = make_bridge(FakeTelegramClient([busy, quiet]))  # default page: 200
+    first = bridge.poll(None)
+    assert [e.text for e in first] == ["first", "after the run", "later"]
+    assert bridge.poll(first[0].id) == first[1:]
+
+
+def test_a_message_arriving_in_a_chat_already_read_is_not_lost():
+    now = [NOW]
+
+    class MessagesArriveDuringTheScan(FakeTelegramClient):
+        async def iter_messages(self, entity, **kw):
+            if entity == 2 and len(self.chats[2].messages) == 1:
+                self.chats[1].messages.append(FakeMessage(2, now[0] + 1, "into chat 1"))
+                self.chats[2].messages.append(FakeMessage(2, now[0] + 2, "into chat 2"))
+                now[0] += 3
+            async for m in super().iter_messages(entity, **kw):
+                yield m
+
+    client = MessagesArriveDuringTheScan(
+        [FakeChat(1, [FakeMessage(1, T0, "a")]), FakeChat(2, [FakeMessage(1, T0 + 1, "b")])]
+    )
+    bridge = TelethonBridge(1, "h", "x", client_factory=lambda: client, clock=lambda: now[0])
+    first = bridge.poll(None)
+    assert [e.text for e in first] == ["a", "b"]
+    now[0] += 60
+    assert [e.text for e in bridge.poll(first[-1].id)] == ["into chat 1", "into chat 2"]
+
+
 def test_bad_cursor_raises():
     bridge, _ = make_bridge(FakeTelegramClient([]))
     with pytest.raises(UnknownCursorError):
@@ -235,8 +291,10 @@ def test_download_media_returns_bytes_and_enforces_cap():
     client = FakeTelegramClient([FakeChat(42, [voice, huge])])
     bridge, _ = make_bridge(client, max_media_bytes=1000)
     assert bridge.download_media("42.2") == b"OggS!"
-    with pytest.raises(Exception, match="cap"):
+    with pytest.raises(MediaUnavailable, match="cap"):
         bridge.download_media("42.3")
+    with pytest.raises(MediaUnavailable, match="not found"):
+        bridge.download_media("42.99")
     with pytest.raises(ValueError):
         bridge.download_media("../etc/passwd")
 

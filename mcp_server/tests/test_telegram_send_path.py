@@ -97,6 +97,7 @@ def test_flood_wait_too_long_leaves_the_row_pending_and_retryable(store, client)
     queued = gate.request_send("42", "hello")
     res = gate.approve(queued.queue_id)
     assert res.status == "denied" and "BridgeRateLimited" in res.reason
+    assert "may have been delivered" not in res.reason  # a flood wait sends nothing
     assert store.get_queued_send(queued.queue_id)["status"] == "pending"
     assert client.sent == []
     client.flood = {}
@@ -225,3 +226,49 @@ def test_auto_send_is_queued_when_the_session_stays_busy(store, client, tmp_path
     assert res.status == "queued" and "BridgeBusy" in res.reason
     assert client.sent == [] and client.calls == []
     assert make_gate(store, bridge).approve(res.queue_id).status == "sent"
+
+
+def test_a_failing_disconnect_after_a_send_does_not_queue_it_again(store, bridge, client):
+    async def disconnect() -> None:
+        raise ConnectionError("reset by peer")
+
+    client.disconnect = disconnect
+    store.set_policy("42", auto_policy())
+    res = make_gate(store, bridge).request_send("42", "ok merci")
+    assert res.status == "sent" and client.sent == [(42, "ok merci")]
+
+
+@pytest.mark.parametrize("release", [False, True], ids=["auto", "released"])
+def test_an_error_after_delivery_says_it_may_have_been_sent(store, bridge, client, release):
+    deliver = client.send_message
+
+    async def send_then_drop(*args, **kwargs):
+        await deliver(*args, **kwargs)
+        raise ConnectionError("dropped before the reply")
+
+    client.send_message = send_then_drop
+    gate = make_gate(store, bridge)
+    if not release:
+        store.set_policy("42", auto_policy())
+    res = gate.request_send("42", "ok merci")
+    if release:
+        assert "may have been delivered" not in res.reason
+        res = gate.approve(res.queue_id)
+    assert client.sent == [(42, "ok merci")]
+    assert "may have been delivered" in res.reason
+    assert "may have been delivered" in store.get_queued_send(res.queue_id)["reason"]
+
+
+def test_a_release_that_may_have_been_sent_keeps_why_it_was_held(store, bridge, client):
+    async def drop(*args, **kwargs):
+        raise ConnectionError("dropped before the reply")
+
+    client.send_message = drop
+    gate = make_gate(store, bridge)
+    queued = gate.request_send("42", "ok merci")
+    held_for = store.get_queued_send(queued.queue_id)["reason"]
+    gate.approve(queued.queue_id)
+    gate.approve(queued.queue_id)  # a second failure does not pile up warnings
+    reason = store.get_queued_send(queued.queue_id)["reason"]
+    assert reason.startswith("may have been delivered") and reason.endswith(held_for)
+    assert reason.count("may have been delivered") == 1

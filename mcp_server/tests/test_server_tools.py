@@ -21,7 +21,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from shared.fake_bridge import FakeBridge
 from shared.store import Message, Store
 
-from mcp_server.draft_client import MockDraft
+from mcp_server.draft_client import IncompleteAnswer, MockDraft
 from mcp_server.gate import KILL_SWITCH_ENV
 from mcp_server.server import create_mcp_server
 
@@ -158,6 +158,46 @@ def test_propose_tools_write_one_audit_row_and_send_nothing(
     assert bridge.outbox == [] and store.list_queued_sends() == []
 
 
+class _RecordingDraft(MockDraft):
+    def __init__(self) -> None:
+        self.threads: list[list[str]] = []
+
+    def _record(self, thread: list[dict[str, Any]]) -> None:
+        self.threads.append([m["id"] for m in thread])
+
+    def draft_reply(self, thread, instructions):
+        self._record(thread)
+        return super().draft_reply(thread, instructions)
+
+    def analyze(self, thread):
+        self._record(thread)
+        return super().analyze(thread)
+
+    def summarize(self, thread):
+        self._record(thread)
+        return super().summarize(thread)
+
+
+def test_propose_tools_hand_the_model_the_latest_messages_oldest_first(store: Store) -> None:
+    draft = _RecordingDraft()
+    mcp = create_mcp_server(store, draft, None)
+    call(mcp, "draft_reply", chat_id="chat-1", instructions="x", limit=3)
+    call(mcp, "analyze_conversation", chat_id="chat-1", limit=3)
+    call(mcp, "summarize_chat", chat_id="chat-1", limit=3)
+    assert draft.threads == [["m5", "m6", "m7"]] * 3
+
+
+def test_an_unfinished_answer_fails_the_tool_and_is_not_audited(store: Store) -> None:
+    class Cut(MockDraft):
+        def draft_reply(self, thread, instructions):
+            raise IncompleteAnswer("stop_reason=max_tokens")
+
+    with pytest.raises(ToolError, match="max_tokens"):
+        mcp = create_mcp_server(store, Cut(), None)
+        call(mcp, "draft_reply", chat_id="chat-1", instructions="x")
+    assert store.list_audit(chat_id="chat-1") == []
+
+
 # -- read tools: every argument is honoured -------------------------------------------
 
 
@@ -172,6 +212,9 @@ def test_list_messages_honours_before_and_limit(mcp: MCPServer) -> None:
 
     older = rows(mcp, "list_messages", chat_id="chat-1", before=newest[-1]["ts"], limit=3)
     assert [m["id"] for m in older] == ["m4", "m3", "m2"]
+
+    by_id = rows(mcp, "list_messages", chat_id="chat-1", before_id="m5", limit=3)
+    assert by_id == older
 
 
 def test_search_messages_can_be_scoped_to_one_chat(mcp: MCPServer) -> None:

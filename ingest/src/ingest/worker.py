@@ -10,6 +10,8 @@ Routing per modality:
 - `doc`/`video`   -> `content_text = "[attachment: <name>]"`, `processed = 1`
                      immediately (no derivation needed).
 
+A media caption is appended to `content_text` as a `caption: ...` line.
+
 `Worker` is constructed with the `Bridge` and `Store`, plus two
 *optional* hooks, `stt` and `vision`, that `process_pending()` calls if
 configured. Neither hook is implemented here — real STT lives in `ingest.stt`
@@ -69,6 +71,30 @@ MAX_FAILURES_IN_A_ROW = 3  # the hook itself is down (refused key, no credit)
 #: A row that failed this many times is set aside, then tried again much later.
 MAX_ROW_ATTEMPTS = 3
 RETRY_SET_ASIDE_AFTER = 3600.0
+
+
+#: API statuses that will repeat for every row (key, credit, model, rate limit):
+#: the pass stops calling that hook at once.
+_HOOK_WIDE_STATUSES = frozenset({401, 402, 403, 404, 429})
+
+
+def _is_hook_wide(exc: Exception) -> bool:
+    status = getattr(exc, "status_code", None)
+    return status in _HOOK_WIDE_STATUSES or (status == 400 and "credit" in str(exc).lower())
+
+
+class MediaMissing(ValueError):
+    """A pending row whose media file is gone: it can never be derived."""
+
+
+def _is_permanent(exc: Exception) -> bool:
+    """Whether retrying this row can never succeed. A 400 only counts when the
+    API names the image: it also answers 400 for a low credit balance.
+    """
+    if isinstance(exc, MediaMissing):
+        return True
+    status = getattr(exc, "status_code", None)
+    return status == 413 or (status == 400 and "image" in str(exc).lower())
 
 
 @dataclass(frozen=True)
@@ -206,7 +232,7 @@ class Worker:
                     ts=event.ts,
                     direction=event.direction,
                     modality=event.modality,
-                    content_text=content_text,
+                    content_text=_with_caption(content_text, media_meta),
                     media_path=str(media_path) if media_path is not None else None,
                     media_meta=media_meta,
                     processed=processed,
@@ -221,7 +247,9 @@ class Worker:
                     ts=event.ts,
                     direction=event.direction,
                     modality=event.modality,
-                    content_text=f"[attachment: {_attachment_name(event)}]",
+                    content_text=_with_caption(
+                        f"[attachment: {_attachment_name(event)}]", media_meta
+                    ),
                     media_meta=media_meta,
                     processed=1,
                 )
@@ -262,6 +290,9 @@ class Worker:
         `process_pending()` call (this instance once the cap is raised, or a
         fresh instance/process) without re-captioning already-processed rows.
 
+        A permanent failure (missing file, image the API rejects) marks the row
+        processed with a failure text; any other leaves it pending.
+
         Each modality is read on its own and takes at most `MAX_ROWS_PER_PASS`
         rows, so neither can hide the other. An error is logged and costs only
         its row: after `MAX_ROW_ATTEMPTS` the row is set aside for
@@ -291,17 +322,34 @@ class Worker:
         for row in [r for r in rows if r["id"] not in aside][:MAX_ROWS_PER_PASS]:
             try:
                 updated += process(row)
-            except Exception:
+            except Exception as exc:
+                if _is_permanent(exc):  # the row's own fault: says nothing about the hook
+                    logger.warning("worker.processing_abandoned id=%s: %s", row["id"], exc)
+                    self._abandon(row)
+                    updated += 1
+                    continue
                 logger.exception("worker.derive_failed id=%s", row["id"])
                 attempts = self._failures.get(row["id"], (0, 0.0))[0]
                 self._failures[row["id"]] = (attempts + 1, now)
                 failures_in_a_row += 1
-                if failures_in_a_row >= MAX_FAILURES_IN_A_ROW:
+                if _is_hook_wide(exc) or failures_in_a_row >= MAX_FAILURES_IN_A_ROW:
                     break
             else:
                 self._failures.pop(row["id"], None)
                 failures_in_a_row = 0
         return updated
+
+    def _abandon(self, row: dict[str, Any]) -> None:
+        """Mark a row that can never be derived as processed. Text derived by an
+        earlier pass (before a `reprocess`) is kept.
+        """
+        placeholder = _PLACEHOLDER_TEXT[row["modality"]]
+        meta = row.get("media_meta")
+        if row["content_text"] == _with_caption(placeholder, meta):
+            failed = f"{placeholder[:-1]}: processing failed]"
+            self.store.finish_processing(row["id"], _with_caption(failed, meta))
+        else:
+            self.store.mark_processed(row["id"])
 
     def reprocess(self, modality: Modality) -> int:
         """Reset every row of `modality` back to `processed = 0` so the next
@@ -325,7 +373,8 @@ class Worker:
             media_meta["confidence"] = result.confidence
         if result.duration is not None:
             media_meta["duration"] = result.duration
-        self.store.finish_processing(row["id"], result.text, media_meta or None)
+        content_text = _with_caption(result.text, original_meta)
+        self.store.finish_processing(row["id"], content_text, media_meta or None)
         return True
 
     def _process_image_row(self, row: dict[str, Any]) -> bool:
@@ -356,7 +405,8 @@ class Worker:
             media_meta["ocr"] = result.ocr
         if result.confidence is not None:
             media_meta["confidence"] = result.confidence
-        self.store.finish_processing(row["id"], f"[image] {result.text}", media_meta or None)
+        content_text = _with_caption(f"[image] {result.text}", original_meta)
+        self.store.finish_processing(row["id"], content_text, media_meta or None)
         self._captioned_count += 1
         return True
 
@@ -364,8 +414,19 @@ class Worker:
     def _read_media(row: dict[str, Any]) -> bytes:
         media_path = row.get("media_path")
         if not media_path:
-            raise ValueError(f"message {row['id']!r} is pending but has no media_path")
-        return Path(media_path).read_bytes()
+            raise MediaMissing(f"message {row['id']!r} is pending but has no media_path")
+        try:
+            return Path(media_path).read_bytes()
+        except FileNotFoundError as exc:
+            raise MediaMissing(f"media file of message {row['id']!r} is gone") from exc
+
+
+def _with_caption(content_text: str, media_meta: dict[str, Any] | None) -> str:
+    """Add what the sender wrote under the media: search and the MCP tools that
+    draft or summarize only read `content_text`.
+    """
+    caption = (media_meta or {}).get("caption")
+    return f"{content_text}\ncaption: {caption}" if caption else content_text
 
 
 def _attachment_name(event: BridgeEvent) -> str:

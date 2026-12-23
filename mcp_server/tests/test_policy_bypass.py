@@ -50,6 +50,14 @@ CAUGHT: list[tuple[str, str]] = [
     ("card_mixed_separators", "4970 1012-3456.7890"),
     ("card_zero_width", f"4970{ZWSP}1012{ZWSP}3456{ZWSP}7890"),
     ("card_fullwidth", "４９７０１０１２３４５６７８９０"),
+    ("card_then_expiry_spaced", "4970 1012 3456 7890 12 27"),
+    ("card_then_expiry_dashed", "4970 1012 3456 7890 12-27"),
+    ("card_then_expiry_joined", "4970101234567890 1227"),
+    ("code_before_amount", "I'll send EUR 500"),
+    ("code_before_amount_joined", "USD5000 it is"),
+    ("amount_k_symbol", "ça coûte 5k€"),
+    ("amount_k_word", "20k euros"),
+    ("code_in_two_groups", "your code is 123 456"),
 ]
 
 STILL_MISSED: list[tuple[str, str, str]] = [

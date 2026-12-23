@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from shared.store import Store
 from shared.telethon_bridge import BridgeRateLimited
 
+import ingest.__main__ as entry
 from ingest.__main__ import cursor_key_for, main, run
 
 
@@ -72,3 +75,40 @@ def test_telegram_after_the_fake_quickstart_ingests(tmp_path, monkeypatch):
 
     (worker,) = workers
     assert worker.store.get_cursor(worker.cursor_key) is None
+
+
+SCENARIO = Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "scenario.json"
+
+
+@pytest.fixture
+def start(tmp_path, monkeypatch):
+    """Run `main()` up to the poll loop and hand back the worker it built."""
+    for name in ("ANTHROPIC_API_KEY", "MAX_CAPTION_IMAGES"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("STORE_DB_PATH", str(tmp_path / "messages.db"))
+    monkeypatch.setenv("MEDIA_DIR", str(tmp_path / "media"))
+    monkeypatch.setenv("BRIDGE_SCENARIO", str(SCENARIO))
+    monkeypatch.setenv("TELEGRAM_API_ID", "1")
+    monkeypatch.setenv("TELEGRAM_API_HASH", "h")
+    built = []
+    monkeypatch.setattr(entry, "run", lambda worker, interval: built.append(worker))
+
+    def _start(kind):
+        monkeypatch.setenv("BRIDGE", kind)
+        assert entry.main() == 0
+        return built[-1]
+
+    return _start
+
+
+def test_a_fake_cursor_is_not_handed_to_telegram(start, tmp_path):
+    start("fake").run_once()
+    worker = start("telegram")  # never polled here: that would go to the network
+    assert worker.store.get_cursor(worker.cursor_key) is None
+
+
+def test_the_old_single_cursor_is_taken_over_by_telegram(start, tmp_path):
+    Store(tmp_path / "messages.db").set_cursor("default", "tg.1700000000.42.7")
+    worker = start("telegram")
+    assert worker.cursor_key == "telegram"
+    assert worker.store.get_cursor("telegram") == "tg.1700000000.42.7"

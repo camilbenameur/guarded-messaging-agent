@@ -191,6 +191,20 @@ def test_list_messages_pagination(store: Store) -> None:
     assert [m["id"] for m in older] == ["m1", "m0"]
 
 
+def test_list_messages_pages_through_messages_sharing_a_second(store: Store) -> None:
+    store.upsert_message(_msg(id="old", ts=1_700_000_000))
+    album = [f"p{i}" for i in range(6)]
+    for message_id in album:
+        store.upsert_message(_msg(id=message_id, ts=1_700_000_100))
+
+    seen: list[str] = []
+    before_id = None
+    while page := store.list_messages("chat-1", limit=4, before_id=before_id):
+        seen += [m["id"] for m in page]
+        before_id = seen[-1]
+    assert seen == [*reversed(album), "old"]
+
+
 def test_get_context_returns_radius_around_anchor(store: Store) -> None:
     for i in range(7):
         store.upsert_message(_msg(id=f"c{i}", ts=1_700_000_000 + i))

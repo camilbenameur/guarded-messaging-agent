@@ -51,6 +51,8 @@ _MAX_LONG_EDGE = 1024
 #: A caption + short OCR transcript + confidence fits comfortably in a few
 #: hundred tokens; kept small on purpose.
 _MAX_TOKENS = 400
+#: Second and last attempt when a caption is cut (a screenshot full of text).
+_RETRY_MAX_TOKENS = 1500
 
 #: Sentinel `Caption.text` for a response we could not parse into the
 #: expected tool call (e.g. the model declined despite the forced
@@ -222,36 +224,41 @@ class ClaudeVision:
             )
 
         client = self._get_client()
-        response = client.messages.create(
-            model=self.model,
-            max_tokens=_MAX_TOKENS,
-            # Captions are high-volume/low-stakes: no extended thinking, and
-            # NO temperature/top_p/top_k (the latter 400s on this model).
-            thinking={"type": "disabled"},
-            system=_CAPTION_SYSTEM_PROMPT,
-            tools=[_REPORT_CAPTION_TOOL],
-            tool_choice={"type": "tool", "name": _REPORT_CAPTION_TOOL["name"]},
-            messages=[
-                {
-                    "role": "user",
-                    "content": [
-                        # Image block BEFORE the text block, per the interfaces
-                        # contract's vision API rule.
-                        {
-                            "type": "image",
-                            "source": {
-                                "type": "base64",
-                                "media_type": media_type,
-                                "data": image_b64,
+        for max_tokens in (_MAX_TOKENS, _RETRY_MAX_TOKENS):
+            response = client.messages.create(
+                model=self.model,
+                max_tokens=max_tokens,
+                # Captions are high-volume/low-stakes: no extended thinking, and
+                # NO temperature/top_p/top_k (the latter 400s on this model).
+                thinking={"type": "disabled"},
+                system=_CAPTION_SYSTEM_PROMPT,
+                tools=[_REPORT_CAPTION_TOOL],
+                tool_choice={"type": "tool", "name": _REPORT_CAPTION_TOOL["name"]},
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            # Image block BEFORE the text block, per the interfaces
+                            # contract's vision API rule.
+                            {
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": media_type,
+                                    "data": image_b64,
+                                },
                             },
-                        },
-                        {"type": "text", "text": user_text},
-                    ],
-                }
-            ],
-        )
+                            {"type": "text", "text": user_text},
+                        ],
+                    }
+                ],
+            )
+            stop_reason = getattr(response, "stop_reason", None)
+            if stop_reason != "max_tokens":
+                break
 
-        for block in response.content:
+        content = [] if stop_reason == "refusal" else response.content
+        for block in content:
             if getattr(block, "type", None) == "tool_use" and getattr(
                 block, "name", None
             ) == _REPORT_CAPTION_TOOL["name"]:
@@ -265,15 +272,18 @@ class ClaudeVision:
                 confidence = (
                     float(confidence_raw) if isinstance(confidence_raw, (int, float)) else None
                 )
+                text = description or FALLBACK_TEXT
+                if stop_reason == "max_tokens":
+                    text += " (truncated)"
                 return Caption(
-                    text=description or FALLBACK_TEXT,
+                    text=text,
                     ocr=visible_text or None,
                     confidence=confidence,
                 )
 
         logger.warning(
             "vision.no_tool_use_block",
-            extra={"stop_reason": getattr(response, "stop_reason", None)},
+            extra={"stop_reason": stop_reason},
         )
         return Caption(text=FALLBACK_TEXT, ocr=None, confidence=0.0)
 
