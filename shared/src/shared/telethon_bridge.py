@@ -84,6 +84,10 @@ class BridgeError(RuntimeError):
     """Base class for TelethonBridge failures."""
 
 
+class BridgeMediaError(BridgeError):
+    """This media can never be downloaded (over the cap, deleted, no content)."""
+
+
 class BridgeAuthError(BridgeError):
     """No usable Telegram session. Fix: run `python -m shared.telegram_login`."""
 
@@ -424,19 +428,19 @@ class TelethonBridge:
 
         msg = await self._retry(get)
         if msg is None:
-            raise BridgeError(f"message {chat_id}.{message_id} not found (deleted?)")
+            raise BridgeMediaError(f"message {chat_id}.{message_id} not found (deleted?)")
         return msg
 
     async def _download(self, client: Any, chat_id: int, message_id: int) -> bytes:
         msg = await self._fetch_message(client, chat_id, message_id)
         size = getattr(_file_obj(msg), "size", None)
         if size is not None and size > self.max_media_bytes:
-            raise BridgeError(
+            raise BridgeMediaError(
                 f"media {chat_id}.{message_id} is {size} bytes, over the {self.max_media_bytes} cap"
             )
         data = await self._retry(lambda: client.download_media(msg, file=bytes))
         if data is None:
-            raise BridgeError(f"message {chat_id}.{message_id} has no downloadable media")
+            raise BridgeMediaError(f"message {chat_id}.{message_id} has no downloadable media")
         return bytes(data)
 
     async def _send(self, client: Any, chat_id: int, text: str) -> str:

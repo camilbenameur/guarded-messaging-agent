@@ -30,6 +30,7 @@ from typing import Any, Protocol
 
 from shared.bridge import Bridge, BridgeEvent
 from shared.store import Message, Modality, Store
+from shared.telethon_bridge import BridgeMediaError
 
 logger = logging.getLogger(__name__)
 
@@ -178,7 +179,15 @@ class Worker:
                 )
             )
         elif event.modality in _DERIVED_MODALITIES:
-            media_path = self._download_media(event)
+            processed = 0
+            try:
+                media_path = self._download_media(event)
+            except BridgeMediaError as exc:
+                # Permanent: raising would replay this event and stall every later one.
+                logger.warning(
+                    "worker.media_unavailable", extra={"event_id": event.id, "error": str(exc)}
+                )
+                media_path, processed = None, 1
             self.store.upsert_message(
                 Message(
                     id=event.id,
@@ -190,7 +199,7 @@ class Worker:
                     content_text=_PLACEHOLDER_TEXT[event.modality],
                     media_path=str(media_path) if media_path is not None else None,
                     media_meta=media_meta,
-                    processed=0,
+                    processed=processed,
                 )
             )
         elif event.modality in _ATTACHMENT_MODALITIES:
@@ -247,6 +256,8 @@ class Worker:
         """
         updated = 0
         for row in self.store.list_pending(modality=modality):
+            if not row.get("media_path"):
+                continue  # no bytes to derive from (`reprocess` resets these rows too)
             if row["modality"] == "audio" and self.stt is not None:
                 self._process_audio_row(row)
                 updated += 1
