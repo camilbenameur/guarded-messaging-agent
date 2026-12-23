@@ -62,6 +62,12 @@ def create_mcp_server(
         draft_client = build_default_draft_client()
     send_gate = SendGate(store, bridge=bridge)
 
+    def thread_for_draft(chat_id: str, limit: int) -> list[dict[str, Any]]:
+        """The last `limit` messages in reading order: the store lists them
+        newest first, and a model reads a conversation top to bottom.
+        """
+        return list(reversed(store.list_messages(chat_id, limit=limit)))
+
     mcp = MCPServer(SERVER_NAME)
 
     # -- read tools (no side effects) ----------------------------------------
@@ -136,7 +142,7 @@ def create_mcp_server(
         is send_message, which is gated). Returns the proposed text only; the
         attempt is recorded in the audit log.
         """
-        thread = store.list_messages(chat_id, limit=limit)
+        thread = thread_for_draft(chat_id, limit)
         draft = draft_client.draft_reply(thread, instructions)
         store.append_audit(
             "draft", chat_id, {"instructions": instructions, "draft": draft.text}
@@ -150,7 +156,7 @@ def create_mcp_server(
         conversation is going, or whether it needs attention, before deciding
         whether to draft a reply, summarize it, or escalate.
         """
-        thread = store.list_messages(chat_id, limit=limit)
+        thread = thread_for_draft(chat_id, limit)
         analysis = draft_client.analyze(thread)
         store.append_audit("analyze", chat_id, {"analysis": analysis.text})
         return analysis.text
@@ -161,7 +167,7 @@ def create_mcp_server(
         for "what did I miss" or daily-digest style requests instead of
         re-reading every message from list_messages yourself.
         """
-        thread = store.list_messages(chat_id, limit=limit)
+        thread = thread_for_draft(chat_id, limit)
         summary = draft_client.summarize(thread)
         store.append_audit("summarize", chat_id, {"summary": summary.text})
         return summary.text
