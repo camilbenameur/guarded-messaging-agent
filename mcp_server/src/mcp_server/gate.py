@@ -18,11 +18,19 @@ Outcomes of `SendGate.request_send`:
   global circuit breaker — refuses ALL sends, auto and pre-approved alike)
   or a malformed policy (fail closed).
 
+Durability: a send is written to `send_queue` as ``sending`` before the bridge
+is called, and closed with its audit row in one transaction. If that fails, or
+the process dies, the row stays ``sending``: never sent again, and an auto send
+still counts against the rate limit. For an hour, a new request with the same
+text for the same chat is queued for a human instead of going out on its own.
+
 Concurrency: `approve` claims a queue row with a compare-and-set
 (`pending` -> `sending`) before calling the bridge, so two approvers can never
-both send it; a bridge error releases the claim. `request_send` holds
-`Store.send_lock` from the rate-limit count to the audit row, so concurrent
-auto sends in one process cannot overshoot `max_auto_per_hour`.
+both send it; a bridge error releases the claim only if it is a
+`SendNotDelivered`, since any other error may follow a delivery. An auto
+send holds `Store.send_lock` from the rate-limit count to the audit row, so
+concurrent ones in one process cannot overshoot `max_auto_per_hour`; a request
+that is refused or queued does not take it.
 
 This module is the only place in the codebase allowed to call
 `Bridge.send_text`. Every decision writes exactly one audit row, so nothing
@@ -30,7 +38,8 @@ happens silently: ``send`` (sent), ``send_queued``, ``send_denied`` (kill
 switch, malformed policy), ``send_rejected``, and for a release or rejection
 that did not happen ``approve_denied`` / ``reject_denied`` (unknown id, already
 resolved or claimed, no bridge) and ``send_failed`` (the bridge raised; the row
-goes back to pending). The row's `chat_id` is None when the queue id is unknown.
+goes back to pending if nothing left, else stays ``sending``). The row's
+`chat_id` is None when the queue id is unknown.
 
 Determinism for tests: the clock is injected (`clock=`), rate limiting counts
 auto-sends off the audit log's timestamps (written with that same clock), and
@@ -41,12 +50,13 @@ from __future__ import annotations
 
 import logging
 import os
+import sqlite3
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from shared.bridge import Bridge
+from shared.bridge import Bridge, SendNotDelivered
 from shared.store import Store
 
 from mcp_server.policy import Decision, SendContext, evaluate
@@ -59,8 +69,6 @@ logger = logging.getLogger(__name__)
 KILL_SWITCH_ENV = "SEND_KILL_SWITCH"
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 
-QUEUE_STATUS_SENDING = "sending"  # claimed by one approver, bridge call in flight
-QUEUE_STATUS_APPROVED = "approved"
 QUEUE_STATUS_REJECTED = "rejected"
 
 
@@ -72,6 +80,13 @@ def kill_switch_on() -> bool:
     container (`docker compose up -d --force-recreate mcp`).
     """
     return os.environ.get(KILL_SWITCH_ENV, "").strip().lower() in _TRUTHY
+
+
+def _delivery_unknown(exc: Exception, queue_id: int) -> str:
+    return (
+        f"bridge failed ({type(exc).__name__}: {exc}) and the message may have been delivered; "
+        f"not retried, queued send {queue_id} stays 'sending'. Check the chat before sending again"
+    )
 
 
 @dataclass(frozen=True)
@@ -117,20 +132,30 @@ class SendGate:
         """Gate one send request. See the module docstring for the flow;
         every branch writes exactly one audit row.
         """
+        # A refusal or a queued request must not wait behind a send in progress.
+        now = int(self._clock())
+        outcome = self._evaluate(chat_id, text, intent, confidence, now)
+        if isinstance(outcome, GateResult):
+            return outcome
         # The rate-limit count, the send and its audit row must be one unit:
         # otherwise concurrent requests all read the same count and all send.
         with self._store.send_lock:
-            return self._request_send_locked(chat_id, text, intent, confidence)
+            # Read again: kill switch, policy and budget may have changed while waiting.
+            now = int(self._clock())
+            outcome = self._evaluate(chat_id, text, intent, confidence, now)
+            if isinstance(outcome, GateResult):
+                return outcome
+            return self._auto_send(chat_id, text, outcome, now)
 
-    def _request_send_locked(
+    def _evaluate(
         self,
         chat_id: str,
         text: str,
         intent: str | None,
         confidence: float | None,
-    ) -> GateResult:
-        now = int(self._clock())
-
+        now: int,
+    ) -> GateResult | Decision:
+        """Refuse or queue the request, or return the decision that lets it leave."""
         if kill_switch_on():
             return self._deny(chat_id, text, "kill switch active (SEND_KILL_SWITCH)", now)
 
@@ -142,7 +167,9 @@ class SendGate:
             return self._deny(chat_id, text, decision.reason, now)
         if decision.outcome == "queue":
             return self._enqueue(chat_id, text, decision.reason, now)
+        return decision
 
+    def _auto_send(self, chat_id: str, text: str, decision: Decision, now: int) -> GateResult:
         # decision.outcome == "allow" — auto-policy pass.
         if self._bridge is None:
             return self._enqueue(
@@ -151,23 +178,49 @@ class SendGate:
                 decision.reason + " — but no bridge configured; queued for manual release",
                 now,
             )
-        try:
-            message_id = self._bridge.send_text(chat_id, text)
-        except Exception as exc:  # transport failure: fail closed, park for a human
-            logger.warning("gate.bridge_error", extra={"chat_id": chat_id, "error": str(exc)})
+        # Held under `send_lock`, so an unclosed row is not one of ours in flight:
+        # it may have been delivered, and a caller told so may just ask again.
+        unclosed = self._store.find_unclosed_auto_send(chat_id, text, now - 3600)
+        if unclosed is not None:
             return self._enqueue(
                 chat_id,
                 text,
-                f"{decision.reason} — but the bridge failed ({type(exc).__name__}); queued",
+                f"{decision.reason} — but queued send {unclosed} has the same text and may "
+                "already have been delivered; check the chat before releasing",
                 now,
             )
-        self._store.append_audit(
-            "send",
-            chat_id,
-            {"text": text, "reason": decision.reason, "message_id": message_id},
-            approved_by="auto-policy",
-            ts=now,
-        )
+        # Recorded before the call: a send that leaves is never unaccounted for.
+        queue_id = self._store.begin_auto_send(chat_id, text, decision.reason, now)
+        try:
+            message_id = self._bridge.send_text(chat_id, text)
+        except SendNotDelivered as exc:  # transport failure: park for a human
+            logger.warning("gate.bridge_error", extra={"chat_id": chat_id, "error": str(exc)})
+            reason = f"{decision.reason} — but the bridge failed ({type(exc).__name__}); queued"
+            payload = {"text": text, "reason": reason, "queue_id": queue_id}
+            self._store.requeue_auto_send(queue_id, chat_id, payload, now)
+            return GateResult(status="queued", reason=reason, queue_id=queue_id)
+        except Exception as exc:  # it may have left: never offer it for another send
+            logger.error("gate.delivery_unknown", extra={"queue_id": queue_id, "error": str(exc)})
+            reason = _delivery_unknown(exc, queue_id)
+            self._store.append_audit(
+                "send_failed",
+                chat_id,
+                {"text": text, "reason": reason, "queue_id": queue_id},
+                approved_by=None,
+                ts=now,
+            )
+            return GateResult(status="denied", reason=reason, queue_id=queue_id)
+        try:
+            self._store.finish_auto_send(
+                queue_id,
+                chat_id,
+                {"text": text, "reason": decision.reason, "message_id": message_id},
+                now,
+            )
+        except sqlite3.Error as exc:  # it did leave: say so, the row stays `sending`
+            logger.error(
+                "gate.sent_not_recorded", extra={"queue_id": queue_id, "error": str(exc)}
+            )
         logger.info("gate.sent_auto", extra={"chat_id": chat_id, "message_id": message_id})
         return GateResult(status="sent", reason=decision.reason, message_id=message_id)
 
@@ -229,7 +282,7 @@ class SendGate:
             )
         try:
             message_id = self._bridge.send_text(row["chat_id"], row["text"])
-        except Exception as exc:  # the row goes back to pending; retry later
+        except SendNotDelivered as exc:  # the row goes back to pending; retry later
             self._store.release_queued_send(queue_id)
             logger.warning("gate.bridge_error", extra={"queue_id": queue_id, "error": str(exc)})
             return self._refuse(
@@ -240,21 +293,28 @@ class SendGate:
                 now,
                 approved_by,
             )
-        self._store.resolve_queued_send(
-            queue_id,
-            QUEUE_STATUS_APPROVED,
-            approved_by=approved_by,
-            sent_message_id=message_id,
-            ts=now,
-            from_status=QUEUE_STATUS_SENDING,
-        )
-        self._store.append_audit(
-            "send",
-            row["chat_id"],
-            {"text": row["text"], "queue_id": queue_id, "message_id": message_id},
-            approved_by=approved_by,
-            ts=now,
-        )
+        except Exception as exc:  # it may have left: the row stays `sending`
+            logger.error("gate.delivery_unknown", extra={"queue_id": queue_id, "error": str(exc)})
+            return self._refuse(
+                "send_failed",
+                queue_id,
+                row,
+                _delivery_unknown(exc, queue_id),
+                now,
+                approved_by,
+            )
+        try:
+            self._store.finish_released_send(
+                queue_id,
+                row["chat_id"],
+                {"text": row["text"], "queue_id": queue_id, "message_id": message_id},
+                approved_by,
+                now,
+            )
+        except sqlite3.Error as exc:  # it did leave: say so, the row stays `sending`
+            logger.error(
+                "gate.sent_not_recorded", extra={"queue_id": queue_id, "error": str(exc)}
+            )
         logger.info(
             "gate.sent_released",
             extra={"chat_id": row["chat_id"], "queue_id": queue_id, "message_id": message_id},
@@ -316,7 +376,7 @@ class SendGate:
         is_first_contact = len(self._store.list_messages(chat_id, limit=1)) == 0
         auto_sends_last_hour = self._store.count_audit(
             "send", chat_id=chat_id, approved_by="auto-policy", since_ts=now - 3600
-        )
+        ) + self._store.count_auto_sends_in_flight(chat_id, now - 3600)
         return SendContext(
             chat_id=chat_id,
             text=text,

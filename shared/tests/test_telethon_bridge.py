@@ -380,3 +380,134 @@ def test_service_chat_env_var_reaches_the_bridge():
     assert build_bridge(env).include_service_chat is False  # type: ignore[union-attr]
     on = build_bridge({**env, "GMA_INGEST_SERVICE_CHAT": "1"})
     assert on.include_service_chat is True  # type: ignore[union-attr]
+
+
+def test_messages_arriving_during_a_poll_are_not_skipped():
+    now = [NOW]
+
+    class ArrivesMidPoll(FakeTelegramClient):
+        """A lands in the first chat after it was read, B in the second before it is."""
+
+        arrived = False
+
+        async def iter_messages(self, entity, **kw):
+            async for m in super().iter_messages(entity, **kw):
+                yield m
+            if entity == 1 and not self.arrived:
+                self.arrived = True
+                self.chats[1].messages.append(FakeMessage(2, NOW + 1, "late A"))
+                self.chats[2].messages.append(FakeMessage(2, NOW + 2, "late B"))
+                now[0] = NOW + 3
+
+    client = ArrivesMidPoll(
+        [
+            FakeChat(1, [FakeMessage(1, NOW - 60, "a")]),
+            FakeChat(2, [FakeMessage(1, NOW - 50, "b")]),
+        ]
+    )
+    bridge = TelethonBridge(1, "h", "x", client_factory=lambda: client, clock=lambda: now[0])
+
+    first = bridge.poll(None)
+    assert [e.text for e in first] == ["a", "b"]
+    now[0] = NOW + 60
+    assert [e.text for e in bridge.poll(first[-1].id)] == ["late A", "late B"]
+
+
+def _drain(bridge: TelethonBridge, polls: int = 10) -> list[str]:
+    seen: list[str] = []
+    cursor = None
+    for _ in range(polls):
+        batch = bridge.poll(cursor)
+        if batch:
+            seen += [e.text for e in batch]
+            cursor = batch[-1].id
+    return seen
+
+
+def _service_messages(count: int) -> list[FakeMessage]:
+    return [FakeMessage(i, T0 + i, action=object()) for i in range(1, count + 1)]
+
+
+def test_a_full_page_of_service_messages_does_not_freeze_the_cursor():
+    noisy = FakeChat(1, [*_service_messages(9), FakeMessage(10, T0 + 10, "after the joins")])
+    quiet = FakeChat(2, [FakeMessage(1, T0 + 100, "q")])
+    bridge, _ = make_bridge(FakeTelegramClient([noisy, quiet]), per_chat_limit=4)
+    assert _drain(bridge) == ["after the joins", "q"]
+
+
+def test_reading_past_pages_of_service_messages_is_paced():
+    noisy = FakeChat(1, [*_service_messages(9), FakeMessage(10, T0 + 10, "after the joins")])
+    bridge, sleeps = make_bridge(FakeTelegramClient([noisy]), per_chat_limit=4)
+    assert [e.text for e in bridge.poll(None)] == ["after the joins"]
+    assert sleeps.calls == [1.0, 1.0]
+
+
+def test_a_chat_holding_only_service_messages_does_not_hold_back_the_others():
+    noisy = FakeChat(1, _service_messages(9))
+    quiet = FakeChat(2, [FakeMessage(1, T0 + 100, "q")])
+    bridge, _ = make_bridge(FakeTelegramClient([noisy, quiet]), per_chat_limit=4)
+    assert _drain(bridge) == ["q"]
+
+
+def test_a_connection_that_fails_half_way_is_closed():
+    class FailsAfterTransport(FakeTelegramClient):
+        async def connect(self) -> None:
+            await super().connect()
+            raise ConnectionError("first request failed")
+
+    client = FailsAfterTransport(scenario_chats())
+    bridge, _ = make_bridge(client)
+    with pytest.raises(ConnectionError):
+        bridge.poll(None)
+    assert not client.connected
+
+
+@pytest.mark.parametrize("silent", ["connect", "is_user_authorized", "iter_dialogs"])
+def test_a_silent_peer_is_given_up_and_disconnected(silent):
+    import asyncio
+
+    client = FakeTelegramClient(scenario_chats())
+
+    async def hang(*args, **kwargs):
+        await asyncio.sleep(30)
+
+    async def hang_dialogs():
+        await asyncio.sleep(30)
+        yield
+
+    if silent == "connect":
+        connect = client.connect
+
+        async def connect_then_hang() -> None:
+            await connect()
+            await hang()
+
+        client.connect = connect_then_hang
+    else:
+        setattr(client, silent, hang_dialogs if silent == "iter_dialogs" else hang)
+    bridge, _ = make_bridge(client, request_timeout=0.05, keep_connected=True)
+
+    with pytest.raises(TimeoutError):
+        bridge.poll(None)
+    assert not client.connected
+
+
+def test_the_time_limit_does_not_cut_a_flood_wait_short():
+    import asyncio
+
+    class SlowSleep(Sleeps):
+        async def __call__(self, seconds: float) -> None:
+            await asyncio.sleep(0.2)
+            await super().__call__(seconds)
+
+    client = FakeTelegramClient(scenario_chats(), flood={"iter_dialogs": [1]})
+    bridge = TelethonBridge(
+        1,
+        "h",
+        "x",
+        client_factory=lambda: client,
+        sleep=SlowSleep(),
+        clock=lambda: NOW,
+        request_timeout=0.1,
+    )
+    assert len(bridge.poll(None)) == 5

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+
 import pytest
 from shared.fake_telethon import FakeChat, FakeMessage, FakeTelegramClient
 from shared.store import Message, Store
@@ -108,3 +110,118 @@ def test_auto_send_bridge_failure_falls_back_to_queue(store, client):
     store.set_policy("42", auto_policy())
     res = make_gate(store, bridge).request_send("42", "ok")
     assert res.status == "queued" and client.sent == []
+
+
+# -- an error that does not prove nothing left ----------------------------------------
+
+
+def _lose_the_acknowledgement(client: FakeTelegramClient) -> None:
+    deliver = client.send_message
+
+    async def send_message(entity, text, link_preview=True):
+        await deliver(entity, text, link_preview)
+        raise ConnectionError("connection lost")
+
+    client.send_message = send_message
+
+
+def test_release_with_a_lost_acknowledgement_is_never_sent_twice(store, bridge, client):
+    _lose_the_acknowledgement(client)
+    gate = make_gate(store, bridge)
+    queue_id = gate.request_send("42", "hello").queue_id
+
+    first = gate.approve(queue_id)
+
+    assert first.status == "denied" and "may have been delivered" in first.reason
+    assert store.get_queued_send(queue_id)["status"] == "sending"
+    assert gate.approve(queue_id).status == "denied"
+    assert client.sent == [(42, "hello")]
+
+
+def test_auto_send_with_a_lost_acknowledgement_is_not_queued_again(store, bridge, client):
+    _lose_the_acknowledgement(client)
+    store.set_policy("42", {**auto_policy(), "rate_limit": {"max_auto_per_hour": 1}})
+    gate = make_gate(store, bridge)
+
+    first = gate.request_send("42", "ok")
+
+    assert first.status == "denied" and "may have been delivered" in first.reason
+    assert gate.list_pending() == []
+    assert [r["action"] for r in store.list_audit()] == ["send_failed"]
+    assert gate.request_send("42", "ok again").status == "queued"  # budget used
+    assert client.sent == [(42, "ok")]
+
+
+def test_disconnect_failure_does_not_turn_a_delivery_into_an_error(store, bridge, client):
+    async def disconnect() -> None:
+        raise OSError("session file is read-only")
+
+    client.disconnect = disconnect
+    store.set_policy("42", auto_policy())
+
+    assert make_gate(store, bridge).request_send("42", "ok").status == "sent"
+    assert client.sent == [(42, "ok")]
+
+
+@pytest.mark.parametrize("broken", ["connect", "get_input_entity", "refused"])
+def test_a_failure_that_proves_nothing_left_keeps_the_send_releasable(
+    store, bridge, client, broken
+):
+    from telethon.errors import ChatWriteForbiddenError
+
+    method = "send_message" if broken == "refused" else broken
+    original = getattr(client, method)
+
+    async def fail(*args, **kwargs):
+        if broken == "refused":
+            raise ChatWriteForbiddenError(request=None)
+        raise ConnectionError("offline")
+
+    setattr(client, method, fail)
+    gate = make_gate(store, bridge)
+    queue_id = gate.request_send("42", "hello").queue_id
+
+    assert gate.approve(queue_id).status == "denied"
+    assert store.get_queued_send(queue_id)["status"] == "pending"
+
+    setattr(client, method, original)
+    assert gate.approve(queue_id).status == "sent"
+    assert client.sent == [(42, "hello")]
+
+
+def test_auto_send_does_not_sleep_on_a_long_flood_wait(store, client):
+    sleeps = []
+
+    async def sleep(seconds):
+        sleeps.append(seconds)
+
+    bridge = TelethonBridge(1, "h", "x", client_factory=lambda: client, sleep=sleep)
+    client.flood = {"send_message": [600]}
+    store.set_policy("42", auto_policy())
+
+    res = make_gate(store, bridge).request_send("42", "ok")
+
+    assert res.status == "queued" and "BridgeRateLimited" in res.reason
+    assert sleeps == [] and client.sent == []
+
+
+def test_auto_send_is_queued_when_the_session_stays_busy(store, client, tmp_path):
+    """The worker holds the session lock for as long as a flood wait lasts."""
+    fcntl = pytest.importorskip("fcntl")
+    bridge = TelethonBridge(
+        1, "h", tmp_path / "s", client_factory=lambda: client, send_wait=0.2
+    )
+    bridge._use_lock = True  # off by default with a fake client
+    store.set_policy("42", auto_policy())
+
+    with open(tmp_path / "s.session.lock", "a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        # the timer only keeps a bridge that waits for ever from hanging the test
+        unstick = threading.Timer(5, fcntl.flock, (held, fcntl.LOCK_UN))
+        unstick.start()
+        res = make_gate(store, bridge).request_send("42", "ok")
+        unstick.cancel()
+
+    assert res.status == "queued" and "BridgeBusy" in res.reason
+    assert client.sent == [] and client.calls == []
+    assert make_gate(store, bridge).approve(res.queue_id).status == "sent"

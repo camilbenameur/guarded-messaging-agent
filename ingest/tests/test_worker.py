@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 from shared.fake_bridge import FakeBridge
-from shared.store import Store
+from shared.store import Message, Store
 
 from ingest.worker import Caption, Transcript, Worker
 
@@ -443,3 +443,204 @@ def test_reprocess_resets_processed_flag_for_modality(
     updated = worker.process_pending()
     assert updated == audio_count
     assert store.get_message("evt-002")["processed"] == 1
+
+
+# -- media that cannot be downloaded ---------------------------------------------
+
+
+def _telethon_bridge(chats: list, **kwargs: object):
+    from shared.fake_telethon import FakeTelegramClient
+    from shared.telethon_bridge import TelethonBridge
+
+    client = FakeTelegramClient(chats)
+    bridge = TelethonBridge(
+        1,
+        "h",
+        "x",
+        client_factory=lambda: client,
+        clock=lambda: 1_800_000_000,
+        **kwargs,  # type: ignore[arg-type]
+    )
+    return bridge, client
+
+
+def _voice(message_id: int, ts: int, size: int):
+    from shared.fake_telethon import FakeMessage, file_info
+
+    return FakeMessage(message_id, ts, voice=object(), file=file_info(size=size), payload=b"Ogg")
+
+
+@pytest.mark.parametrize(
+    ("broken", "label"),
+    [("too_big", "too large"), ("deleted", "deleted"), ("empty", "no media")],
+)
+def test_unavailable_media_is_marked_and_does_not_stop_ingestion(
+    store: Store, media_dir: Path, broken: str, label: str
+) -> None:
+    from shared.fake_telethon import FakeChat, FakeMessage
+
+    t0 = 1_800_000_000 - 3600
+    voice = _voice(1, t0, size=10**9 if broken == "too_big" else 3)
+    bridge, client = _telethon_bridge(
+        [FakeChat(42, [voice]), FakeChat(43, [FakeMessage(1, t0 + 10, "later")])],
+        max_media_bytes=1000,
+    )
+    if broken == "deleted":
+
+        async def get_messages(entity, ids):
+            return None
+
+        client.get_messages = get_messages
+    if broken == "empty":
+
+        async def download_media(message, file=bytes):
+            return None
+
+        client.download_media = download_media
+    worker = Worker(bridge, store, media_dir=media_dir, stt=_FakeStt())
+
+    assert worker.run_once() == 2
+
+    (row,) = store.list_messages("42")
+    assert row["content_text"] == f"[voice note: {label}]"
+    assert (row["processed"], row["media_path"]) == (1, None)
+    assert [m["content_text"] for m in store.list_messages("43")] == ["later"]
+    assert worker.run_once() == 0
+    # a backfill has nothing to read for this row and must leave it alone
+    assert worker.reprocess("audio") == 0
+    assert worker.process_pending() == 0
+
+
+class _FailsOnSecondDownload(FakeBridge):
+    def __init__(self, path: Path) -> None:
+        super().__init__(path)
+        self.downloads: list[str] = []
+
+    def download_media(self, media_ref: str) -> bytes:
+        self.downloads.append(media_ref)
+        if len(self.downloads) == 2:
+            raise ConnectionError("transient")
+        return super().download_media(media_ref)
+
+
+def test_transient_error_keeps_the_progress_made_before_it(store: Store, media_dir: Path) -> None:
+    bridge = _FailsOnSecondDownload(SCENARIO_PATH)
+    media = [e for e in bridge.events if e.modality in ("audio", "image")]
+    worker = _worker(bridge, store, media_dir)
+
+    with pytest.raises(ConnectionError):
+        worker.run_once()
+
+    failed_at = bridge.events.index(media[1])
+    assert store.get_cursor(worker.cursor_key) == bridge.events[failed_at - 1].id
+    assert worker.run_once() == len(bridge.events) - failed_at
+    assert bridge.downloads.count(media[0].media_ref) == 1
+
+
+def test_replayed_event_is_not_downloaded_again(store: Store, media_dir: Path) -> None:
+    bridge = _FailsOnSecondDownload(SCENARIO_PATH)
+    voice = next(e for e in bridge.events if e.modality == "audio")
+    worker = _worker(bridge, store, media_dir)
+    worker._ingest_event(voice)
+    worker._ingest_event(voice)
+    assert bridge.downloads == [voice.media_ref]
+
+
+# -- rows that fail to derive ------------------------------------------------------
+
+
+class _RefusedVision:
+    """A refused API key: every call raises."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def caption(self, image_bytes: bytes, context: str) -> Caption:
+        self.calls += 1
+        raise RuntimeError("401 invalid x-api-key")
+
+
+def test_failing_captions_do_not_stop_voice_notes(
+    bridge: FakeBridge, store: Store, media_dir: Path
+) -> None:
+    worker = _worker(bridge, store, media_dir, stt=_FakeStt(), vision=_RefusedVision())
+    worker.run_once()
+
+    updated = worker.process_pending()
+
+    audio = sum(1 for e in bridge.events if e.modality == "audio")
+    assert updated == audio
+    assert store.list_pending("audio") == []
+    assert store.list_pending("image") != []  # left for a later pass
+
+
+def _pending_row(store: Store, media_dir: Path, message_id: str, modality: str, ts: int) -> None:
+    path = media_dir / message_id
+    path.write_bytes(message_id.encode())
+    store.upsert_message(
+        Message(
+            id=message_id,
+            chat_id="c",
+            sender_id="s",
+            ts=ts,
+            direction="in",
+            modality=modality,  # type: ignore[arg-type]
+            content_text="[placeholder]",
+            media_path=str(path),
+            processed=0,
+        )
+    )
+
+
+class _FailsOnBadStt(_FakeStt):
+    def __init__(self) -> None:
+        self.bad_calls = 0
+
+    def transcribe(self, audio_bytes: bytes, media_meta: dict) -> Transcript:
+        if audio_bytes.startswith(b"bad"):
+            self.bad_calls += 1
+            raise RuntimeError("cannot decode")
+        return super().transcribe(audio_bytes, media_meta)
+
+
+def test_a_row_that_keeps_failing_is_set_aside_for_a_while(
+    bridge: FakeBridge, store: Store, media_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = [1000.0]
+    monkeypatch.setattr("ingest.worker.time.monotonic", lambda: clock[0])
+    _pending_row(store, media_dir, "bad", "audio", 1)
+    _pending_row(store, media_dir, "good", "audio", 2)
+    stt = _FailsOnBadStt()
+    worker = _worker(bridge, store, media_dir, stt=stt)
+
+    assert worker.process_pending() == 1
+    for _ in range(5):
+        assert worker.process_pending() == 0
+    assert stt.bad_calls == 3
+
+    clock[0] += 3600
+    worker.process_pending()
+    assert stt.bad_calls == 4
+
+
+def test_a_backlog_of_capped_images_does_not_hide_a_voice_note(
+    bridge: FakeBridge, store: Store, media_dir: Path
+) -> None:
+    for i in range(1000):
+        _pending_row(store, media_dir, f"img-{i}", "image", i)
+    _pending_row(store, media_dir, "note", "audio", 5000)
+    worker = _worker(
+        bridge, store, media_dir, stt=_FakeStt(), vision=_FakeVision(), max_caption_images=0
+    )
+
+    assert worker.process_pending() == 1
+    assert store.get_message("note")["processed"] == 1  # type: ignore[index]
+
+
+def test_one_pass_is_bounded(bridge: FakeBridge, store: Store, media_dir: Path) -> None:
+    for i in range(60):
+        _pending_row(store, media_dir, f"note-{i}", "audio", i)
+    worker = _worker(bridge, store, media_dir, stt=_FakeStt())
+
+    assert worker.process_pending() == 50
+    assert worker.process_pending() == 10

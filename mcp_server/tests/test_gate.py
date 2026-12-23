@@ -6,10 +6,12 @@ switch, rate limits, ...) lives in `test_redteam.py`.
 
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 from typing import Any
 
 import pytest
+from shared.bridge import SendNotDelivered
 from shared.fake_bridge import FakeBridge
 from shared.store import Message, Store
 
@@ -154,7 +156,7 @@ def test_non_dict_policy_is_denied_and_audited(
 
 class _FailingBridge:
     def send_text(self, chat_id: str, text: str) -> str:
-        raise ConnectionError("offline")
+        raise SendNotDelivered("offline")
 
 
 def _queued(gate: SendGate) -> int:
@@ -278,7 +280,7 @@ def test_failed_release_leaves_the_row_pending_and_is_audited(store: Store) -> N
     queued = gate.request_send("chat-1", "will fail")
     assert queued.queue_id is not None
     result = gate.approve(queued.queue_id)
-    assert result.status == "denied" and "ConnectionError" in result.reason
+    assert result.status == "denied" and "SendNotDelivered" in result.reason
     row = store.get_queued_send(queued.queue_id)
     assert row is not None and row["status"] == "pending"
     failed = [r for r in store.list_audit(chat_id="chat-1") if r["action"] == "send_failed"]
@@ -337,3 +339,98 @@ def test_first_contact_rule_does_not_fire_once_the_strangers_own_message_is_stor
     policy["auto_reply"]["allow_when"] = {"sender_in": ["chat-1"]}
     store.set_policy("stranger", policy)
     assert gate.request_send("stranger", "hello again").status == "queued"
+
+
+# -- a send is recorded before it leaves ----------------------------------------------
+
+
+class _DiesAfterDelivery(FakeBridge):
+    """Delivers, then the process is interrupted before anything is written."""
+
+    def send_text(self, chat_id: str, text: str) -> str:
+        super().send_text(chat_id, text)
+        raise KeyboardInterrupt
+
+
+class _DatabaseLockedAfterDelivery(FakeBridge):
+    """Delivers, then another process takes the SQLite write lock for good."""
+
+    def __init__(self, path: Path, db_path: Path) -> None:
+        super().__init__(path)
+        self.other = sqlite3.connect(db_path, check_same_thread=False)
+
+    def send_text(self, chat_id: str, text: str) -> str:
+        message_id = super().send_text(chat_id, text)
+        self.other.execute("BEGIN IMMEDIATE")
+        return message_id
+
+
+def _budget_of_one() -> dict[str, Any]:
+    return {**auto_policy(), "rate_limit": {"max_auto_per_hour": 1}}
+
+
+def test_auto_send_interrupted_after_delivery_still_uses_the_budget(store: Store) -> None:
+    store.set_policy("chat-1", _budget_of_one())
+    bridge = _DiesAfterDelivery(SCENARIO_PATH)
+    gate = SendGate(store, bridge=bridge, clock=lambda: float(BASE_TS + 1000))
+
+    with pytest.raises(KeyboardInterrupt):
+        gate.request_send("chat-1", "first")
+
+    (row,) = store.list_queued_sends(status="sending")
+    assert (row["text"], row["approved_by"]) == ("first", "auto-policy")
+    assert gate.request_send("chat-1", "second").status == "queued"
+    assert len(bridge.outbox) == 1
+
+
+def test_auto_send_that_cannot_be_recorded_afterwards_is_reported_sent(store: Store) -> None:
+    store.set_policy("chat-1", _budget_of_one())
+    bridge = _DatabaseLockedAfterDelivery(SCENARIO_PATH, store.db_path)
+    gate = SendGate(store, bridge=bridge, clock=lambda: float(BASE_TS + 1000))
+
+    result = gate.request_send("chat-1", "first")
+    bridge.other.rollback()
+
+    assert result.status == "sent"
+    assert [r["text"] for r in store.list_queued_sends(status="sending")] == ["first"]
+    assert gate.request_send("chat-1", "second").status == "queued"
+    assert len(bridge.outbox) == 1
+
+
+def test_release_that_cannot_be_recorded_afterwards_is_reported_sent(store: Store) -> None:
+    bridge = _DatabaseLockedAfterDelivery(SCENARIO_PATH, store.db_path)
+    gate = SendGate(store, bridge=bridge, clock=lambda: float(BASE_TS + 1000))
+    queue_id = _queued(gate)
+
+    result = gate.approve(queue_id)
+    bridge.other.rollback()
+
+    assert result.status == "sent"
+    # not closed, and never offered for a second release
+    assert store.get_queued_send(queue_id)["status"] == "sending"  # type: ignore[index]
+    assert gate.approve(queue_id).status == "denied"
+    assert len(bridge.outbox) == 1
+
+
+class _LosesTheAcknowledgement(FakeBridge):
+    def send_text(self, chat_id: str, text: str) -> str:
+        super().send_text(chat_id, text)
+        raise ConnectionError("connection lost")
+
+
+def test_asking_again_after_an_unconfirmed_send_does_not_send_it_again(store: Store) -> None:
+    store.set_policy("chat-1", auto_policy())
+    bridge = _LosesTheAcknowledgement(SCENARIO_PATH)
+    gate = SendGate(store, bridge=bridge, clock=lambda: float(BASE_TS + 1000))
+    assert gate.request_send("chat-1", "once").status == "denied"
+
+    again = gate.request_send("chat-1", "once")
+
+    assert again.status == "queued" and "may already have been delivered" in again.reason
+    assert [m["text"] for m in bridge.outbox] == ["once"]
+
+
+def test_delivered_auto_send_leaves_no_queue_row(gate: SendGate, store: Store) -> None:
+    store.set_policy("chat-1", auto_policy())
+    assert gate.request_send("chat-1", "ok").status == "sent"
+    assert store.list_queued_sends(status=None) == []
