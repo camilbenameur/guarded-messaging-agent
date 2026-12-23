@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,7 @@ from shared.telethon_bridge import (
     BridgeRateLimited,
     TelethonBridge,
     make_event_id,
+    message_to_event,
     parse_event_id,
 )
 
@@ -144,6 +146,36 @@ def test_other_media_become_doc_and_video():
     events = make_bridge(FakeTelegramClient([chat]))[0].poll(None)
     assert [e.modality for e in events] == ["doc", "video"]
     assert events[0].media_meta["filename"] == "a.pdf"
+
+
+def test_a_text_with_a_link_preview_stays_a_text():
+    """Real Telethon types: `Message.photo` returns the preview's photo."""
+    types = pytest.importorskip("telethon.tl.types")
+    photo = types.Photo(
+        id=1,
+        access_hash=0,
+        file_reference=b"",
+        date=None,
+        dc_id=1,
+        sizes=[types.PhotoSize(type="x", w=10, h=10, size=1)],
+    )
+    page = types.WebPage(
+        id=1, url="https://example.com", display_url="example.com", hash=0, photo=photo
+    )
+    msg = types.Message(
+        id=3,
+        peer_id=types.PeerUser(42),
+        date=datetime.fromtimestamp(T0, UTC),
+        message="Menu: https://example.com",
+        media=types.MessageMediaWebPage(webpage=page),
+    )
+    assert msg.photo is not None
+    event = message_to_event(msg, "42")
+    assert (event.modality, event.text, event.media_ref) == (
+        "text",
+        "Menu: https://example.com",
+        None,
+    )
 
 
 def test_include_channels_flag():
