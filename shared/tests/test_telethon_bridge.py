@@ -209,6 +209,28 @@ def test_a_full_page_of_skipped_messages_does_not_freeze_polling():
     assert bridge.poll(first[0].id) == first[1:]
 
 
+def test_a_message_arriving_in_a_chat_already_read_is_not_lost():
+    now = [NOW]
+
+    class MessagesArriveDuringTheScan(FakeTelegramClient):
+        async def iter_messages(self, entity, **kw):
+            if entity == 2 and len(self.chats[2].messages) == 1:
+                self.chats[1].messages.append(FakeMessage(2, now[0] + 1, "into chat 1"))
+                self.chats[2].messages.append(FakeMessage(2, now[0] + 2, "into chat 2"))
+                now[0] += 3
+            async for m in super().iter_messages(entity, **kw):
+                yield m
+
+    client = MessagesArriveDuringTheScan(
+        [FakeChat(1, [FakeMessage(1, T0, "a")]), FakeChat(2, [FakeMessage(1, T0 + 1, "b")])]
+    )
+    bridge = TelethonBridge(1, "h", "x", client_factory=lambda: client, clock=lambda: now[0])
+    first = bridge.poll(None)
+    assert [e.text for e in first] == ["a", "b"]
+    now[0] += 60
+    assert [e.text for e in bridge.poll(first[-1].id)] == ["into chat 1", "into chat 2"]
+
+
 def test_bad_cursor_raises():
     bridge, _ = make_bridge(FakeTelegramClient([]))
     with pytest.raises(UnknownCursorError):

@@ -25,8 +25,13 @@ Design points
   so every `FloodWaitError` reaches `_retry`, which sleeps the wait Telegram asked
   for (plus one second) and retries up to `max_flood_retries` times. A wait longer
   than `max_flood_wait` or too many retries raises `BridgeRateLimited`
-  carrying `retry_after`; nothing is lost because the cursor only advances for
-  events that were returned.
+  carrying `retry_after`; the cursor only advances for events that were
+  returned.
+- **One cursor for all chats.** Chats are read one after the other, so a poll
+  only returns messages dated before its own start, minus `CLOCK_SKEW_SECONDS`:
+  one that lands in a chat already read is still ahead of the cursor next time.
+  It can still be missed if the local clock is further ahead of Telegram's than
+  that.
 - **Event ids encode the cursor.** The worker persists the id of the last event as
   its cursor, and Telegram message ids are only unique per chat, so an id is
   `tg.<unix ts>.<chat id>.<message id>`. `poll(after)` returns events whose
@@ -76,6 +81,7 @@ DEFAULT_MAX_EVENTS = 500
 DEFAULT_MAX_MEDIA_BYTES = 25 * 1024 * 1024
 DEFAULT_MAX_FLOOD_WAIT = 900.0
 DEFAULT_MAX_FLOOD_RETRIES = 3
+CLOCK_SKEW_SECONDS = 5
 
 Key = tuple[int, str, int]  # (ts, chat_id, message_id)
 
@@ -371,6 +377,8 @@ class TelethonBridge:
     # -- implementations ------------------------------------------------------------
 
     async def _poll(self, client: Any, cursor: Key | None) -> list[BridgeEvent]:
+        # Taken before any chat is read: see "One cursor for all chats" above.
+        until = int(self._clock()) - CLOCK_SKEW_SECONDS
         since = cursor[0] if cursor else int(self._clock() - self.backfill_days * 86400)
         offset = datetime.fromtimestamp(since - 1, UTC)  # exclusive bound, keep same-second msgs
 
@@ -404,14 +412,14 @@ class TelethonBridge:
                 found = False
                 for msg in msgs:
                     key: Key = (_msg_ts(msg), chat_id, int(msg.id))
-                    if cursor is not None and key <= cursor:
+                    if (cursor is not None and key <= cursor) or key[0] >= until:
                         continue
                     ev = message_to_event(msg, chat_id, is_group=is_group)
                     if ev is not None:
                         collected.append((key, ev))
                         found = True
-                if len(msgs) < self.per_chat_limit:
-                    break  # read to the chat's end
+                if len(msgs) < self.per_chat_limit or _msg_ts(msgs[-1]) >= until:
+                    break  # read to the chat's end, or to this poll's bound
                 last = msgs[-1]
                 if found:
                     last_key = (_msg_ts(last), chat_id, int(last.id))
