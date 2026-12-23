@@ -69,7 +69,7 @@ def sanitize(value: object, limit: int | None = None) -> str:
     return "".join(out)
 
 
-def _describe(store: Store, row: dict, text_limit: int) -> list[str]:
+def _describe(store: Store, row: dict, text_limit: int | None = None) -> list[str]:
     chat = store.get_chat(row["chat_id"])
     name = f' name="{sanitize(chat["name"], 80)}"' if chat and chat.get("name") else ""
     return [
@@ -124,7 +124,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.reject and not args.yes:
         row = store.get_queued_send(args.queue_id)
         if row is not None and row["status"] == "pending":
-            print("\n".join(_describe(store, row, text_limit=4000)))
+            print("\n".join(_describe(store, row)))  # what gets sent, uncut
             if not sys.stdin.isatty():
                 print(
                     "error: not a terminal; pass --yes to release without confirmation",
