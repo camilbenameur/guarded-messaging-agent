@@ -22,6 +22,14 @@ SCENARIO = Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "scenari
 CHAT = "chat_alice"
 
 
+@pytest.fixture(autouse=True)
+def _no_developer_dotenv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`main()` loads `.env` from the current directory: keep a real one (API
+    key, Telegram credentials) out of the test process.
+    """
+    monkeypatch.chdir(tmp_path)
+
+
 @pytest.fixture
 def store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Store:
     db = tmp_path / "messages.db"
@@ -132,7 +140,6 @@ def test_store_path_comes_from_dotenv_in_the_current_directory(
 ) -> None:
     _queue(store)
     (tmp_path / ".env").write_text(f"STORE_DB_PATH={store.db_path}\n", encoding="utf-8")
-    monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("STORE_DB_PATH")  # the fixture's value is restored afterwards
     assert main(["--list"]) == 0
     assert "see you at noon" in capsys.readouterr().out
