@@ -174,6 +174,19 @@ def test_list_messages_honours_before_and_limit(mcp: MCPServer) -> None:
     assert [m["id"] for m in older] == ["m4", "m3", "m2"]
 
 
+def test_list_messages_pages_within_one_second(mcp: MCPServer, store: Store) -> None:
+    for i in (40, 41, 42):
+        store.upsert_message(
+            Message(f"m{i}", "chat-3", "alice", 1_700_000_000, "in", "text", "album", processed=1)
+        )
+    first = rows(mcp, "list_messages", chat_id="chat-3", limit=2)
+    last = first[-1]
+    rest = rows(
+        mcp, "list_messages", chat_id="chat-3", before=last["ts"], before_id=last["id"], limit=2
+    )
+    assert [m["id"] for m in first + rest] == ["m42", "m41", "m40"]
+
+
 def test_search_messages_can_be_scoped_to_one_chat(mcp: MCPServer) -> None:
     everywhere = {m["id"] for m in rows(mcp, "search_messages", query="number 3")}
     assert everywhere == {"m3", "m20"}

@@ -350,17 +350,28 @@ class Store:
         return self._message_row(row) if row is not None else None
 
     def list_messages(
-        self, chat_id: str, before: int | None = None, limit: int = 50
+        self,
+        chat_id: str,
+        before: int | None = None,
+        limit: int = 50,
+        before_id: str | None = None,
     ) -> list[dict[str, Any]]:
         """Most recent messages in a chat, newest first, optionally paginated
-        with `before` (exclusive upper bound on `ts`).
+        with `before` (exclusive upper bound on `ts`). Several messages can
+        share a second (an album): pass the `ts` and `id` of the last row of a
+        page as `before` and `before_id` to get the rest of that second too.
         """
         sql = "SELECT * FROM messages WHERE chat_id = ?"
         params: list[Any] = [chat_id]
-        if before is not None:
+        if before is not None and before_id is not None:
+            # Same-second rows are ordered by insertion (rowid), which is the
+            # transport's order; message ids do not sort that way as strings.
+            sql += " AND (ts < ? OR (ts = ? AND rowid < (SELECT rowid FROM messages WHERE id = ?)))"
+            params.extend([before, before, before_id])
+        elif before is not None:
             sql += " AND ts < ?"
             params.append(before)
-        sql += " ORDER BY ts DESC LIMIT ?"
+        sql += " ORDER BY ts DESC, rowid DESC LIMIT ?"
         params.append(limit)
         with self._cursor() as cur:
             rows = cur.execute(sql, params).fetchall()
