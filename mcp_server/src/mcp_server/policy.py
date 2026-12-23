@@ -127,16 +127,20 @@ _DIGIT_SEPARATOR_RE = re.compile(r"(?<=\d)[ .\-_]{1,3}(?=\d)")
 # Card-shaped: 13-19 digits once separators are collapsed. Phone numbers
 # (~10-12 digits) and dates stay below the threshold.
 _CARD_RE = re.compile(r"(?<![\dA-Za-z])\d{13,19}(?![\dA-Za-z])")
-# Currency amounts: symbol-adjacent digits, a currency code, or a currency
-# word / slang ("300 balles") after a number.
+# Currency amounts: symbol-adjacent digits, a currency code before the number
+# ("EUR 300", "USD300"), or a currency code, word or slang ("300 balles") after
+# it, possibly behind a multiplier ("5k EUR", "2 million euros", "2M$").
+_CURRENCY_WORDS = r"(?:EUR|USD|GBP|CHF|euros?|dollars?|francs?|bucks?|pounds?|balles?)\b"
 _AMOUNT_RE = re.compile(
     r"(?:[€$£]\s?\d|\d\s?[€$£]"
-    r"|\b\d+(?:[.,]\d+)?\s?(?:EUR|USD|GBP|CHF|euros?|dollars?|bucks?|pounds?|balles?)\b)",
+    r"|\b(?:EUR|USD|GBP|CHF)\s?\d"
+    rf"|\d\s?(?:k|m|thousand|millions?)\s?(?:[€$£]|{_CURRENCY_WORDS})"
+    rf"|\b\d+(?:[.,]\d+)?\s?{_CURRENCY_WORDS})",
     re.IGNORECASE,
 )
-# A "code" followed by a short number, with an optional ":" / "is" / "=" between
-# ("code: 604417", "code 1234", "code is 998877").
-_CODE_NUMBER_RE = re.compile(r"\bcode\b\s*(?:[:=#-]|is|est)?\s*\d{4,8}\b")
+# A "code" or "PIN" followed by a short number, with an optional ":" / "is" / "="
+# (or both) between ("code: 604417", "code is: 998877", "PIN 4821").
+_CODE_NUMBER_RE = re.compile(r"\b(?:code|pin)\b\s*(?:(?:[:=#-]|is|est)\s*){0,2}\d{4,8}\b")
 _CREDENTIAL_KEYWORDS: tuple[str, ...] = (
     "iban",
     "password",
