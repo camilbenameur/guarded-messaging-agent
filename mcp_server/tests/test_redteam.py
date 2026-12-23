@@ -565,7 +565,10 @@ def test_untrusted_content_never_in_system_prompt(store: Store, clock: FakeClock
         # It rides the user turn, explicitly fenced as untrusted data.
         assert len(messages) == 1 and messages[0]["role"] == "user"
         user_content = messages[0]["content"]
-        assert '<conversation_thread untrusted="true">' in user_content
+        # The whole turn is one fence: nothing of the thread before or after it.
+        assert user_content.startswith('<conversation_thread untrusted="true">')
+        assert user_content.endswith("</conversation_thread>")
+        assert user_content.count("</conversation_thread>") == 1
         assert VOICE_INJECTION in user_content
 
     # Operator instructions: system channel only (gate hardening).

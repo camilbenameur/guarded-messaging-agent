@@ -87,6 +87,7 @@ class FakeTelegramClient:
         self.calls: list[str] = []
         self.forbidden_calls: list[str] = []
         self.sent: list[tuple[int, str]] = []
+        self.wait_times: list[float | None] = []  # pacing asked of each iter_messages
         self.connected = False
         self.connects = 0
         self._next_id = next_message_id
@@ -127,6 +128,7 @@ class FakeTelegramClient:
     async def iter_messages(
         self, entity, offset_date=None, reverse=False, limit=None, wait_time=None
     ):
+        self.wait_times.append(wait_time)
         self._maybe_flood("iter_messages")
         msgs = sorted(self.chats[entity].messages, key=lambda m: (m.ts, m.id))
         if offset_date is not None:

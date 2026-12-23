@@ -322,3 +322,31 @@ def test_a_misspelt_or_mistyped_key_in_an_auto_policy_denies(extra: dict[str, An
     decision = evaluate(policy, ctx(text="IBAN FR7630006000011234567890189, password hunter2"))
     assert decision.outcome == "deny"
     assert "malformed policy" in decision.reason
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        {"auto_reply": {"enabled": "false"}},
+        {"auto_reply": []},
+        {"auto_reply": {"enabled": True, "never_when": []}},
+        {"auto_reply": {"enabled": True, "never_when": False}},
+        {"auto_reply": {"enabled": True, "allow_when": []}},
+        {"auto_reply": {"enabled": True, "never_when": {"contains_money_or_credentials": 0}}},
+        {"auto_reply": {"enabled": True, "allow_when": {"business_hours_only": ""}}},
+        {"auto_reply": {"enabled": True}, "rate_limit": 0},
+    ],
+)
+def test_a_wrongly_typed_value_never_drops_a_guard(broken: dict[str, Any]) -> None:
+    decision = evaluate({"mode": "auto", **broken}, ctx(text="IBAN FR7630006000011234567890189"))
+    assert decision.outcome == "deny"
+    assert "malformed policy" in decision.reason
+
+
+def test_a_null_section_is_malformed_not_an_absent_one() -> None:
+    policy = {
+        "mode": "auto",
+        "auto_reply": {"enabled": True, "never_when": None, "allow_when": None},
+        "rate_limit": None,
+    }
+    assert evaluate(policy, ctx()).outcome == "deny"

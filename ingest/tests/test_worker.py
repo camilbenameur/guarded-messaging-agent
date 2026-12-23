@@ -16,8 +16,11 @@ from pathlib import Path
 import pytest
 from shared.bridge import MediaUnavailable
 from shared.fake_bridge import FakeBridge
+from shared.fake_telethon import FakeChat, FakeMessage, FakeTelegramClient, file_info
 from shared.store import Message, Store
+from shared.telethon_bridge import TelethonBridge
 
+from ingest.vision import ClaudeVision
 from ingest.worker import Caption, Transcript, Worker
 
 FIXTURES_DIR = Path(__file__).resolve().parents[2] / "tests" / "fixtures"
@@ -1125,3 +1128,95 @@ def test_an_outage_stops_a_pass_early_but_rejected_rows_are_all_tried(
 
     assert worker.process_pending() == 1  # the voice note behind the images
     assert vision.calls == calls
+
+
+def test_an_over_cap_voice_note_does_not_stop_ingestion(store: Store, media_dir: Path) -> None:
+    now = 1_800_000_000
+    note = FakeMessage(2, now - 20, voice=object(), file=file_info(size=10**9), payload=b"x")
+    chats = [
+        FakeChat(42, [FakeMessage(1, now - 30, "before"), note]),
+        FakeChat(43, [FakeMessage(1, now - 10, "after")]),
+    ]
+    client = FakeTelegramClient(chats)
+    bridge = TelethonBridge(
+        1,
+        "hash",
+        "unused.session",
+        client_factory=lambda: client,
+        clock=lambda: now,
+        max_media_bytes=1000,
+    )
+    worker = Worker(bridge, store, media_dir=media_dir, stt=_FakeStt())
+
+    assert worker.run_once() == 3
+    assert worker.run_once() == 0  # the cursor moved past the note
+    row = store.list_messages("42", limit=10)[0]
+    assert (row["content_text"], row["processed"]) == ("[voice note: too large]", 1)
+
+    worker.reprocess("audio")  # no media on disk: nothing to recompute, and no error
+    assert worker.process_pending() == 0
+    assert store.get_message(row["id"])["content_text"] == "[voice note: too large]"
+
+
+def test_a_failing_row_does_not_block_the_rows_behind_it(
+    bridge: FakeBridge, store: Store, media_dir: Path
+) -> None:
+    class RefusingClient:
+        @property
+        def messages(self) -> RefusingClient:
+            return self
+
+        def create(self, **kwargs: object) -> None:
+            raise RuntimeError("request refused")
+
+    worker = _worker(
+        bridge, store, media_dir, stt=_FakeStt(), vision=ClaudeVision(client=RefusingClient())
+    )
+    worker.run_once()
+    audio = [e for e in bridge.events if e.modality == "audio"]
+    images = [e for e in bridge.events if e.modality == "image"]
+    assert images[0].ts < audio[-1].ts  # a voice note is queued behind a refused image
+
+    assert worker.process_pending() == len(audio)
+    pending = store.list_pending()
+    assert [row["id"] for row in pending] == [e.id for e in images]
+    assert all(row["content_text"] == "[image]" for row in pending)  # no made-up caption
+
+
+def test_a_hook_that_keeps_failing_is_not_called_for_every_pending_row(
+    bridge: FakeBridge, store: Store, media_dir: Path
+) -> None:
+    store.upsert_chat("c", is_group=False)
+    for i in range(5):
+        path = media_dir / f"img-{i}"
+        path.write_bytes(str(i).encode())
+        store.upsert_message(
+            Message(
+                id=f"img-{i}",
+                chat_id="c",
+                sender_id="s",
+                ts=i,
+                direction="in",
+                modality="image",
+                content_text="[image]",
+                media_path=str(path),
+                processed=0,
+            )
+        )
+    calls: list[bytes] = []
+
+    class RefusesAllButTheLast:
+        def caption(self, image_bytes: bytes, context: str) -> Caption:
+            calls.append(image_bytes)
+            if image_bytes != b"4":
+                raise RuntimeError("refused")
+            return Caption(text="a caption")
+
+    worker = _worker(bridge, store, media_dir, vision=RefusesAllButTheLast())
+
+    assert worker.process_pending() == 0
+    assert calls == [b"0", b"1", b"2"]  # gave up after three in a row
+
+    calls.clear()
+    assert worker.process_pending() == 1
+    assert calls == [b"3", b"4", b"0", b"1", b"2"]  # untried rows first

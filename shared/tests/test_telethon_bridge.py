@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -668,3 +670,78 @@ def test_oversized_voice_note_does_not_stall_ingestion(tmp_path):
 
     worker.reprocess("audio")  # puts the row back to pending: there is still nothing to read
     assert worker.process_pending() == 0
+
+
+def test_skipped_messages_do_not_fill_the_per_chat_limit():
+    service = [FakeMessage(i, T0 + i, action=object()) for i in range(2, 7)]
+    chats = [
+        FakeChat(42, [FakeMessage(1, T0, "before"), *service, FakeMessage(7, T0 + 10, "after")]),
+        FakeChat(43, [FakeMessage(1, T0 + 20, "elsewhere")]),
+    ]
+    bridge, _ = make_bridge(FakeTelegramClient(chats), per_chat_limit=3)
+
+    events = bridge.poll(None)
+
+    assert [e.text for e in events] == ["before", "after", "elsewhere"]
+    assert bridge.poll(events[-1].id) == []
+
+
+def test_reading_a_chat_asks_for_no_pause_between_requests():
+    client = FakeTelegramClient(scenario_chats())
+    bridge, _ = make_bridge(client)
+
+    bridge.poll(None)
+
+    # None would make Telethon sleep 1 s per chat, since the iterator has no limit.
+    assert client.wait_times and set(client.wait_times) == {0}
+
+
+def test_a_disconnect_error_after_delivery_does_not_fail_the_send():
+    class BrokenDisconnect(FakeTelegramClient):
+        async def disconnect(self) -> None:
+            await super().disconnect()
+            raise OSError("session file is locked")
+
+    client = BrokenDisconnect(scenario_chats())
+    bridge, _ = make_bridge(client)
+
+    # An error here would keep the row pending, and approving it again sends twice.
+    assert parse_event_id(bridge.send_text("42", "hello"))[1] == "42"
+    assert client.sent == [(42, "hello")]
+
+
+def test_the_session_lock_keeps_a_second_bridge_out(tmp_path):
+    pytest.importorskip("fcntl")  # no lock on Windows
+    session = tmp_path / "gma.session"
+    session.touch()
+    holding, release, second_in = threading.Event(), threading.Event(), threading.Event()
+
+    class Holder(FakeTelegramClient):
+        async def is_user_authorized(self) -> bool:
+            holding.set()
+            await asyncio.to_thread(release.wait, 30)
+            return True
+
+    class Second(FakeTelegramClient):
+        async def connect(self) -> None:
+            second_in.set()
+            await super().connect()
+
+    def poll_in_background(client: FakeTelegramClient) -> threading.Thread:
+        # No client_factory: that is what turns the lock on, as in production.
+        bridge = TelethonBridge(1, "hash", session)
+        bridge._make_client = lambda: client
+        thread = threading.Thread(target=bridge.poll, args=(None,), daemon=True)
+        thread.start()
+        return thread
+
+    first = poll_in_background(Holder([]))
+    try:
+        assert holding.wait(30)
+        second = poll_in_background(Second([]))
+        assert not second_in.wait(0.3), "second bridge connected while the first held the session"
+    finally:
+        release.set()
+    assert second_in.wait(30)  # released: the wait was the lock, not a hang
+    first.join(30)
+    second.join(30)
