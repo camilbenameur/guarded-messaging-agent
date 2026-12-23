@@ -197,6 +197,10 @@ SERVICE_CHAT_ID = 777000  # Telegram's service notifications (login codes)
 class TelethonBridge:
     """`Bridge` over a Telethon user session. See the module docstring."""
 
+    #: Where the ingest worker saves this transport's position. Event ids are not
+    #: comparable across transports, so it cannot share the fake bridge's cursor.
+    cursor_key = "telegram"
+
     def __init__(
         self,
         api_id: int,

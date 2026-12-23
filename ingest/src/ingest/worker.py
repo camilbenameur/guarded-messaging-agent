@@ -106,7 +106,7 @@ class Worker:
         stt: SttHook | None = None,
         vision: VisionHook | None = None,
         media_dir: str | Path = DEFAULT_MEDIA_DIR,
-        cursor_key: str = DEFAULT_CURSOR_KEY,
+        cursor_key: str | None = None,
         max_caption_images: int | None = None,
     ) -> None:
         self.bridge = bridge
@@ -128,7 +128,7 @@ class Worker:
             max_caption_images if max_caption_images is not None else _default_max_caption_images()
         )
         self._captioned_count = 0
-        self.cursor_key = cursor_key
+        self.cursor_key = cursor_key or getattr(bridge, "cursor_key", DEFAULT_CURSOR_KEY)
 
     # -- ingest loop ----------------------------------------------------------
 
@@ -142,13 +142,22 @@ class Worker:
         `Store.upsert_message` is a no-op for an id already present, so a
         stale/replayed poll never duplicates rows.
         """
-        cursor = self.store.get_cursor(self.cursor_key)
+        cursor = self._load_cursor()
         events = self.bridge.poll(cursor)
         for event in events:
             self._ingest_event(event)
         if events:
             self.store.set_cursor(self.cursor_key, events[-1].id)
         return len(events)
+
+    def _load_cursor(self) -> str | None:
+        cursor = self.store.get_cursor(self.cursor_key)
+        if cursor is None and self.cursor_key == "telegram":
+            # Older Telegram stores saved their position under the default key.
+            legacy = self.store.get_cursor(DEFAULT_CURSOR_KEY)
+            if legacy and legacy.startswith("tg."):
+                return legacy
+        return cursor
 
     def run_forever(self, interval: float) -> None:
         """Call `run_once()` in a loop, sleeping `interval` seconds between
