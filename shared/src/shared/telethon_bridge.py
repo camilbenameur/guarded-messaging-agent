@@ -62,7 +62,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from shared.bridge import BridgeEvent, MediaUnavailable
+from shared.bridge import BridgeEvent, MediaUnavailable, SendNotDelivered
 from shared.fake_bridge import UnknownCursorError
 
 try:  # POSIX inter-process lock; absent on Windows (then no lock is taken).
@@ -90,16 +90,24 @@ class BridgeError(RuntimeError):
     """Base class for TelethonBridge failures."""
 
 
-class BridgeAuthError(BridgeError):
+class BridgeAuthError(BridgeError, SendNotDelivered):
     """No usable Telegram session. Fix: run `python -m shared.telegram_login`."""
 
 
-class BridgeRateLimited(BridgeError):
+class BridgeRateLimited(BridgeError, SendNotDelivered):
     """Telegram asked us to wait longer than we are willing to block."""
 
     def __init__(self, retry_after: float, message: str | None = None) -> None:
         super().__init__(message or f"Telegram flood wait: retry in {retry_after:.0f}s")
         self.retry_after = retry_after
+
+
+class BridgeSendNotDelivered(BridgeError, SendNotDelivered):
+    """A send that failed before the request, or that Telegram refused."""
+
+
+class _InvalidSend(ValueError, SendNotDelivered):
+    """Arguments `send_text` rejects without touching the network."""
 
 
 class BridgeMediaUnavailable(BridgeError, MediaUnavailable):
@@ -124,6 +132,13 @@ def _flood_error_type() -> type[BaseException]:
     from telethon.errors import FloodWaitError
 
     return FloodWaitError
+
+
+def _refused_by_server(exc: BaseException) -> bool:
+    """A 4xx answer is a refusal. A 5xx or a transport error says nothing."""
+    from telethon.errors import RPCError
+
+    return isinstance(exc, RPCError) and 400 <= (exc.code or 0) < 500
 
 
 def _file_obj(msg: Any) -> Any:
@@ -338,7 +353,10 @@ class TelethonBridge:
                 return await work(self._client)
             finally:
                 if not self.keep_connected:
-                    await self._disconnect()
+                    try:
+                        await self._disconnect()
+                    except Exception as exc:  # must not replace the result or the error
+                        logger.warning("telegram.disconnect_failed", extra={"error": str(exc)})
         finally:
             if lock is not None:
                 lock.close()  # releases the flock
@@ -376,12 +394,22 @@ class TelethonBridge:
         try:
             chat = int(chat_id)
         except (TypeError, ValueError):
-            raise ValueError(
+            raise _InvalidSend(
                 f"chat_id must be a numeric Telegram peer id, got {chat_id!r}"
             ) from None
         if not text or not text.strip():
-            raise ValueError("refusing to send an empty message")
-        return self._run(lambda: self._with_client(lambda c: self._send(c, chat, text)))
+            raise _InvalidSend("refusing to send an empty message")
+        requested = threading.Event()  # set once the message may have left
+        try:
+            return self._run(
+                lambda: self._with_client(lambda c: self._send(c, chat, text, requested))
+            )
+        except SendNotDelivered:
+            raise
+        except Exception as exc:
+            if requested.is_set() and not _refused_by_server(exc):
+                raise
+            raise BridgeSendNotDelivered(f"{type(exc).__name__}: {exc}") from exc
 
     # -- implementations ------------------------------------------------------------
 
@@ -471,9 +499,13 @@ class TelethonBridge:
             )
         return bytes(data)
 
-    async def _send(self, client: Any, chat_id: int, text: str) -> str:
+    async def _send(
+        self, client: Any, chat_id: int, text: str, requested: threading.Event
+    ) -> str:
         async def send() -> Any:
+            requested.clear()  # a flood-wait retry starts over
             entity = await client.get_input_entity(chat_id)
+            requested.set()
             return await client.send_message(entity, text, link_preview=False)
 
         sent = await self._retry(send)  # a flood-wait means "not sent", so retrying is safe

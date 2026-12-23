@@ -49,6 +49,12 @@ class MediaUnavailable(Exception):
         self.reason = reason
 
 
+class SendNotDelivered(Exception):
+    """`send_text` raises this when nothing can have left. The send gate reads any
+    other error as possibly delivered and never sends that message again.
+    """
+
+
 class Bridge(Protocol):
     """The interface the ingestion worker (and gated send path) code against.
 

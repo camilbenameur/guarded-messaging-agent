@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from shared.bridge import SendNotDelivered
 from shared.store import Message, Store
 
 from mcp_server.gate import GateResult, SendGate
@@ -42,7 +43,7 @@ class SlowBridge:
         with self._lock:
             if self._fail_first > 0:
                 self._fail_first -= 1
-                raise ConnectionError("transport down")
+                raise SendNotDelivered("transport down")
             message_id = f"sent-{len(self.outbox) + 1}"
             self.outbox.append({"id": message_id, "chat_id": chat_id, "text": text})
             return message_id

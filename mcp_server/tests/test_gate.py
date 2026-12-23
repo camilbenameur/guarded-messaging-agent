@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from shared.bridge import SendNotDelivered
 from shared.fake_bridge import FakeBridge
 from shared.store import Message, Store
 
@@ -155,7 +156,7 @@ def test_non_dict_policy_is_denied_and_audited(
 
 class _FailingBridge:
     def send_text(self, chat_id: str, text: str) -> str:
-        raise ConnectionError("offline")
+        raise SendNotDelivered("offline")
 
 
 def _queued(gate: SendGate) -> int:
@@ -279,7 +280,7 @@ def test_failed_release_leaves_the_row_pending_and_is_audited(store: Store) -> N
     queued = gate.request_send("chat-1", "will fail")
     assert queued.queue_id is not None
     result = gate.approve(queued.queue_id)
-    assert result.status == "denied" and "ConnectionError" in result.reason
+    assert result.status == "denied" and "SendNotDelivered" in result.reason
     row = store.get_queued_send(queued.queue_id)
     assert row is not None and row["status"] == "pending"
     failed = [r for r in store.list_audit(chat_id="chat-1") if r["action"] == "send_failed"]
