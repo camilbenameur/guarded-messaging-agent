@@ -266,6 +266,42 @@ def test_doc_and_video_routing(tmp_path: Path, store: Store) -> None:
     assert video_msg["processed"] == 1
 
 
+@pytest.mark.parametrize(
+    ("modality", "media_ref"),
+    [
+        ("image", "images/text_rdv.png"),
+        ("audio", "audio/fr_meeting.ogg"),
+        ("doc", None),
+        ("video", None),
+    ],
+)
+def test_sender_caption_is_searchable_before_and_after_derivation(
+    tmp_path: Path, store: Store, media_dir: Path, modality: str, media_ref: str | None
+) -> None:
+    event = {
+        "id": "evt-cap-1",
+        "chat_id": "chat_x",
+        "sender_id": "x",
+        "ts": 1_700_000_000,
+        "direction": "in",
+        "modality": modality,
+        "text": None,
+        "media_ref": media_ref,
+        "media_meta": {"caption": "quittance pour mars"},
+    }
+    path = tmp_path / "scenario.json"
+    path.write_text(json.dumps([event]), encoding="utf-8")
+    bridge = FakeBridge(path, fixtures_dir=FIXTURES_DIR)
+    worker = _worker(bridge, store, media_dir, stt=_FakeStt(), vision=_FakeVision())
+
+    worker.run_once()
+    assert [r["id"] for r in store.search("quittance")] == ["evt-cap-1"]
+
+    worker.process_pending()
+    assert [r["id"] for r in store.search("quittance")] == ["evt-cap-1"]
+    assert "sender caption: quittance pour mars" in store.get_message("evt-cap-1")["content_text"]
+
+
 # -- cursor resume / idempotent re-ingest --------------------------------------
 
 
@@ -422,7 +458,7 @@ def test_process_pending_applies_configured_hooks_and_marks_processed(
     image_msg = store.get_message("evt-004")
     assert image_msg is not None
     assert image_msg["processed"] == 1
-    assert image_msg["content_text"] == "[image] a description"
+    assert image_msg["content_text"] == "[image] a description\ntext in image: OCR TEXT"
     assert image_msg["media_meta"]["ocr"] == "OCR TEXT"
 
     # Transcribed/captioned content must be searchable, per the content_text
