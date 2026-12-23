@@ -443,3 +443,56 @@ def test_reprocess_resets_processed_flag_for_modality(
     updated = worker.process_pending()
     assert updated == audio_count
     assert store.get_message("evt-002")["processed"] == 1
+
+
+# -- media that can never be fetched / partial batches ---------------------------
+
+
+def _telegram_bridge(client, **kwargs):
+    from shared.telethon_bridge import TelethonBridge
+
+    return TelethonBridge(
+        1, "h", "unused", client_factory=lambda: client, clock=lambda: 1_800_000_000, **kwargs
+    )
+
+
+def test_oversized_voice_note_does_not_stop_ingestion(store: Store, media_dir: Path) -> None:
+    pytest.importorskip("telethon")
+    from shared.fake_telethon import FakeChat, FakeMessage, FakeTelegramClient, file_info
+
+    t0 = 1_800_000_000 - 3600
+    huge = FakeMessage(2, t0 + 10, voice=object(), file=file_info(size=10**9))
+    client = FakeTelegramClient(
+        [
+            FakeChat(7, [FakeMessage(1, t0, "one"), huge, FakeMessage(3, t0 + 20, "two")]),
+            FakeChat(42, [FakeMessage(1, t0 + 30, "unrelated")]),
+        ]
+    )
+    worker = _worker(_telegram_bridge(client), store, media_dir, stt=_FakeStt())  # type: ignore[arg-type]
+
+    assert worker.run_once() == 4
+    assert worker.run_once() == 0
+    worker.reprocess("audio")  # a row with no media must not be queued again
+    assert worker.process_pending() == 0
+
+    rows = {r["content_text"]: r for r in store.list_messages("7", limit=10)}
+    assert set(rows) == {"one", "[voice note: too large]", "two"}
+    assert rows["[voice note: too large]"]["processed"] == 1
+    assert rows["[voice note: too large]"]["media_path"] is None
+    assert [r["content_text"] for r in store.list_messages("42", limit=10)] == ["unrelated"]
+
+
+def test_a_failing_event_does_not_rewind_the_cursor(
+    bridge: FakeBridge, store: Store, media_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def offline(media_ref: str) -> bytes:
+        raise ConnectionError("offline")
+
+    monkeypatch.setattr(bridge, "download_media", offline)
+    worker = _worker(bridge, store, media_dir)
+    first_media = next(i for i, e in enumerate(bridge.events) if e.modality == "audio")
+
+    with pytest.raises(ConnectionError):
+        worker.run_once()
+
+    assert store.get_cursor(worker.cursor_key) == bridge.events[first_media - 1].id

@@ -6,7 +6,9 @@ Routing per modality:
 - `audio`/`image` -> `content_text` = a placeholder (`"[voice note]"` /
                      `"[image]"`); media bytes are downloaded through the
                      bridge and saved to `<media_dir>/<event.id>`;
-                     `processed = 0` until a derivation pass runs.
+                     `processed = 0` until a derivation pass runs. Media that
+                     can never be fetched (over the size cap, no data) is stored
+                     as e.g. `"[voice note: too large]"`, `processed = 1`.
 - `doc`/`video`   -> `content_text = "[attachment: <name>]"`, `processed = 1`
                      immediately (no derivation needed).
 
@@ -28,7 +30,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
-from shared.bridge import Bridge, BridgeEvent
+from shared.bridge import Bridge, BridgeEvent, PermanentMediaError
 from shared.store import Message, Modality, Store
 
 logger = logging.getLogger(__name__)
@@ -134,8 +136,8 @@ class Worker:
 
     def run_once(self) -> int:
         """Poll the bridge for events after the persisted cursor, route and
-        persist each one, then advance the cursor. Returns the number of
-        events ingested (0 if nothing new).
+        persist each one, advancing the cursor after each. Returns the number
+        of events ingested (0 if nothing new).
 
         Safe to call repeatedly, including across process restarts: the
         cursor is read from and written back to the store, and
@@ -146,8 +148,7 @@ class Worker:
         events = self.bridge.poll(cursor)
         for event in events:
             self._ingest_event(event)
-        if events:
-            self.store.set_cursor(self.cursor_key, events[-1].id)
+            self.store.set_cursor(self.cursor_key, event.id)
         return len(events)
 
     def run_forever(self, interval: float) -> None:
@@ -178,7 +179,16 @@ class Worker:
                 )
             )
         elif event.modality in _DERIVED_MODALITIES:
-            media_path = self._download_media(event)
+            content_text, processed = _PLACEHOLDER_TEXT[event.modality], 0
+            try:
+                media_path = self._download_media(event)
+            except PermanentMediaError as exc:
+                # Retrying cannot help, and failing here would stop every chat.
+                logger.warning(
+                    "ingest.media_unavailable", extra={"row_id": event.id, "error": str(exc)}
+                )
+                media_path, processed = None, 1
+                content_text = f"{content_text[:-1]}: {exc.reason}]"
             self.store.upsert_message(
                 Message(
                     id=event.id,
@@ -187,10 +197,10 @@ class Worker:
                     ts=event.ts,
                     direction=event.direction,
                     modality=event.modality,
-                    content_text=_PLACEHOLDER_TEXT[event.modality],
+                    content_text=content_text,
                     media_path=str(media_path) if media_path is not None else None,
                     media_meta=media_meta,
-                    processed=0,
+                    processed=processed,
                 )
             )
         elif event.modality in _ATTACHMENT_MODALITIES:

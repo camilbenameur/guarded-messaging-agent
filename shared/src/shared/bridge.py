@@ -38,6 +38,17 @@ class BridgeEvent:
     is_group: bool | None = None
 
 
+class PermanentMediaError(RuntimeError):
+    """A message's media can never be fetched (over the size cap, no
+    downloadable data): retrying the same ref cannot succeed. `reason` is a short
+    label the ingest worker puts in the stored row.
+    """
+
+    def __init__(self, message: str, reason: str) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
 class Bridge(Protocol):
     """The interface the ingestion worker (and gated send path) code against.
 
