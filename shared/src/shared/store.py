@@ -644,15 +644,17 @@ class Store:
             )
             return cur.rowcount > 0
 
-    def release_queued_send(self, queue_id: int) -> bool:
+    def release_queued_send(self, queue_id: int, reason: str | None = None) -> bool:
         """Undo a claim after the bridge raised: `sending` -> `pending`, so a
         human can retry. A row that crashed mid-send is left in `sending` and
         is never retried automatically (it may have been delivered).
+        `reason`, when given, replaces the one the approval console shows.
         """
         with self._cursor() as cur:
             cur.execute(
-                "UPDATE send_queue SET status = 'pending' WHERE id = ? AND status = 'sending'",
-                (queue_id,),
+                "UPDATE send_queue SET status = 'pending', reason = COALESCE(?, reason) "
+                "WHERE id = ? AND status = 'sending'",
+                (reason, queue_id),
             )
             return cur.rowcount > 0
 

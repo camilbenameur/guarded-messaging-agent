@@ -46,7 +46,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from shared.bridge import Bridge
+from shared.bridge import Bridge, NotSent
 from shared.store import Store
 
 from mcp_server.policy import Decision, SendContext, evaluate
@@ -84,6 +84,16 @@ class GateResult:
     reason: str
     queue_id: int | None = None
     message_id: str | None = None
+
+
+MAYBE_DELIVERED = "may have been delivered: check the chat before releasing"
+
+
+def _may_have_been_delivered(exc: Exception) -> bool:
+    """False only for errors raised before anything left: `NotSent`, and the
+    `ValueError` a bridge raises for a chat id or text it refuses.
+    """
+    return not isinstance(exc, (NotSent, ValueError))
 
 
 class SendGate:
@@ -155,12 +165,10 @@ class SendGate:
             message_id = self._bridge.send_text(chat_id, text)
         except Exception as exc:  # transport failure: fail closed, park for a human
             logger.warning("gate.bridge_error", extra={"chat_id": chat_id, "error": str(exc)})
-            return self._enqueue(
-                chat_id,
-                text,
-                f"{decision.reason} — but the bridge failed ({type(exc).__name__}); queued",
-                now,
-            )
+            reason = f"{decision.reason} — but the bridge failed ({type(exc).__name__}); queued"
+            if _may_have_been_delivered(exc):  # first: the console truncates long reasons
+                reason = f"{MAYBE_DELIVERED}. {reason}"
+            return self._enqueue(chat_id, text, reason, now)
         self._store.append_audit(
             "send",
             chat_id,
@@ -230,16 +238,14 @@ class SendGate:
         try:
             message_id = self._bridge.send_text(row["chat_id"], row["text"])
         except Exception as exc:  # the row goes back to pending; retry later
-            self._store.release_queued_send(queue_id)
+            reason = f"bridge failed ({type(exc).__name__}: {exc}); row stays pending"
+            warning = None
+            if _may_have_been_delivered(exc):
+                reason = f"{MAYBE_DELIVERED}. {reason}"
+                warning = f"{MAYBE_DELIVERED} (release failed: {type(exc).__name__})"
+            self._store.release_queued_send(queue_id, reason=warning)
             logger.warning("gate.bridge_error", extra={"queue_id": queue_id, "error": str(exc)})
-            return self._refuse(
-                "send_failed",
-                queue_id,
-                row,
-                f"bridge failed ({type(exc).__name__}: {exc}); row stays pending",
-                now,
-                approved_by,
-            )
+            return self._refuse("send_failed", queue_id, row, reason, now, approved_by)
         self._store.resolve_queued_send(
             queue_id,
             QUEUE_STATUS_APPROVED,

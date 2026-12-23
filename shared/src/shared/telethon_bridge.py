@@ -63,7 +63,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from shared.bridge import BridgeEvent, MediaTooLarge, MediaUnavailable
+from shared.bridge import BridgeEvent, MediaTooLarge, MediaUnavailable, NotSent
 from shared.fake_bridge import UnknownCursorError
 
 try:  # POSIX inter-process lock; absent on Windows (then no lock is taken).
@@ -91,11 +91,11 @@ class BridgeError(RuntimeError):
     """Base class for TelethonBridge failures."""
 
 
-class BridgeAuthError(BridgeError):
+class BridgeAuthError(BridgeError, NotSent):
     """No usable Telegram session. Fix: run `python -m shared.telegram_login`."""
 
 
-class BridgeRateLimited(BridgeError):
+class BridgeRateLimited(BridgeError, NotSent):
     """Telegram asked us to wait longer than we are willing to block."""
 
     def __init__(self, retry_after: float, message: str | None = None) -> None:
@@ -338,7 +338,12 @@ class TelethonBridge:
                 return await work(self._client)
             finally:
                 if not self.keep_connected:
-                    await self._disconnect()
+                    # The work is done (a message may be out): a failing
+                    # disconnect must not turn that result into an error.
+                    try:
+                        await self._disconnect()
+                    except Exception:
+                        logger.warning("telegram.disconnect_failed", exc_info=True)
         finally:
             if lock is not None:
                 lock.close()  # releases the flock

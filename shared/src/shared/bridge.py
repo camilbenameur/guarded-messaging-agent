@@ -49,6 +49,12 @@ class MediaTooLarge(MediaUnavailable):
     """The media is over the transport's size cap."""
 
 
+class NotSent(Exception):
+    """Mixed into a `send_text` error known to precede delivery. After any other
+    error the message may have reached its recipient.
+    """
+
+
 class Bridge(Protocol):
     """The interface the ingestion worker (and gated send path) code against.
 
