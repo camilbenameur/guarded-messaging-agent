@@ -31,6 +31,9 @@ switch, malformed policy), ``send_rejected``, and for a release or rejection
 that did not happen ``approve_denied`` / ``reject_denied`` (unknown id, already
 resolved or claimed, no bridge) and ``send_failed`` (the bridge raised; the row
 goes back to pending). The row's `chat_id` is None when the queue id is unknown.
+A bridge error can come after delivery (a disconnect, an unreadable reply):
+unless it is one raised before anything leaves, the reason says delivery is
+unknown, so whoever releases the row checks the chat first.
 
 Determinism for tests: the clock is injected (`clock=`), rate limiting counts
 auto-sends off the audit log's timestamps (written with that same clock), and
@@ -48,6 +51,7 @@ from typing import Any, Literal
 
 from shared.bridge import Bridge
 from shared.store import Store
+from shared.telethon_bridge import BridgeAuthError, BridgeRateLimited
 
 from mcp_server.policy import Decision, SendContext, evaluate
 
@@ -62,6 +66,16 @@ _TRUTHY = frozenset({"1", "true", "yes", "on"})
 QUEUE_STATUS_SENDING = "sending"  # claimed by one approver, bridge call in flight
 QUEUE_STATUS_APPROVED = "approved"
 QUEUE_STATUS_REJECTED = "rejected"
+
+#: Bridge errors raised before anything can have left: a local refusal of the
+#: chat id or text, no usable session, or a flood wait.
+_NOT_SENT_ERRORS = (ValueError, BridgeAuthError, BridgeRateLimited)
+
+
+def _delivery_note(exc: Exception) -> str:
+    if isinstance(exc, _NOT_SENT_ERRORS):
+        return ""
+    return "; delivery unknown, check the chat before releasing it"
 
 
 def kill_switch_on() -> bool:
@@ -158,7 +172,8 @@ class SendGate:
             return self._enqueue(
                 chat_id,
                 text,
-                f"{decision.reason} — but the bridge failed ({type(exc).__name__}); queued",
+                f"{decision.reason} — but the bridge failed ({type(exc).__name__}); queued"
+                f"{_delivery_note(exc)}",
                 now,
             )
         self._store.append_audit(
@@ -236,7 +251,8 @@ class SendGate:
                 "send_failed",
                 queue_id,
                 row,
-                f"bridge failed ({type(exc).__name__}: {exc}); row stays pending",
+                f"bridge failed ({type(exc).__name__}: {exc}); row stays pending"
+                f"{_delivery_note(exc)}",
                 now,
                 approved_by,
             )

@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 from shared.fake_bridge import FakeBridge
 from shared.store import Message, Store
+from shared.telethon_bridge import BridgeAuthError, BridgeRateLimited
 
 from mcp_server.gate import KILL_SWITCH_ENV, SendGate
 
@@ -283,6 +284,41 @@ def test_failed_release_leaves_the_row_pending_and_is_audited(store: Store) -> N
     assert row is not None and row["status"] == "pending"
     failed = [r for r in store.list_audit(chat_id="chat-1") if r["action"] == "send_failed"]
     assert len(failed) == 1 and "offline" in failed[0]["payload"]["reason"]
+
+
+class _DeliversThenRaises:
+    def __init__(self, error: Exception) -> None:
+        self.error = error
+
+    def send_text(self, chat_id: str, text: str) -> str:
+        raise self.error
+
+
+@pytest.mark.parametrize(
+    ("error", "unknown"),
+    [
+        (ConnectionError("lost after send"), True),
+        (AttributeError("no date on the reply"), True),
+        (ValueError("chat_id must be numeric"), False),
+        (BridgeAuthError("no session"), False),
+        (BridgeRateLimited(60), False),
+    ],
+)
+def test_an_error_that_may_follow_delivery_says_delivery_is_unknown(
+    store: Store, error: Exception, unknown: bool
+) -> None:
+    gate = SendGate(store, bridge=_DeliversThenRaises(error), clock=lambda: float(BASE_TS + 1000))
+    store.set_policy("chat-1", auto_policy())
+    queued = gate.request_send("chat-1", "see you")  # auto pass, the bridge raises
+    assert queued.queue_id is not None
+    released = gate.approve(queued.queue_id)
+    for result in (queued, released):
+        assert ("delivery unknown" in result.reason) is unknown, result.reason
+    failed = next(r for r in store.list_audit(chat_id="chat-1") if r["action"] == "send_failed")
+    assert ("delivery unknown" in failed["payload"]["reason"]) is unknown
+    row = store.get_queued_send(queued.queue_id)
+    assert row is not None and row["status"] == "pending"
+    assert ("delivery unknown" in row["reason"]) is unknown
 
 
 def test_approve_and_reject_record_who_acted(gate: SendGate, store: Store) -> None:
