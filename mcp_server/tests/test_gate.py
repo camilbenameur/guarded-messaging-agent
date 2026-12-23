@@ -412,6 +412,24 @@ def test_release_that_cannot_be_recorded_afterwards_is_reported_sent(store: Stor
     assert len(bridge.outbox) == 1
 
 
+class _LosesTheAcknowledgement(FakeBridge):
+    def send_text(self, chat_id: str, text: str) -> str:
+        super().send_text(chat_id, text)
+        raise ConnectionError("connection lost")
+
+
+def test_asking_again_after_an_unconfirmed_send_does_not_send_it_again(store: Store) -> None:
+    store.set_policy("chat-1", auto_policy())
+    bridge = _LosesTheAcknowledgement(SCENARIO_PATH)
+    gate = SendGate(store, bridge=bridge, clock=lambda: float(BASE_TS + 1000))
+    assert gate.request_send("chat-1", "once").status == "denied"
+
+    again = gate.request_send("chat-1", "once")
+
+    assert again.status == "queued" and "may already have been delivered" in again.reason
+    assert [m["text"] for m in bridge.outbox] == ["once"]
+
+
 def test_delivered_auto_send_leaves_no_queue_row(gate: SendGate, store: Store) -> None:
     store.set_policy("chat-1", auto_policy())
     assert gate.request_send("chat-1", "ok").status == "sent"

@@ -715,6 +715,17 @@ class Store:
                 ).fetchone()[0]
             )
 
+    def find_unclosed_auto_send(self, chat_id: str, text: str, since_ts: int) -> int | None:
+        """Id of an auto send of this text to this chat that was never closed."""
+        with self._cursor() as cur:
+            row = cur.execute(
+                "SELECT id FROM send_queue WHERE status = 'sending' "
+                "AND approved_by = 'auto-policy' AND chat_id = ? AND text = ? AND created_ts >= ? "
+                "ORDER BY id DESC LIMIT 1",
+                (chat_id, text, since_ts),
+            ).fetchone()
+            return None if row is None else int(row[0])
+
     def finish_auto_send(
         self, queue_id: int, chat_id: str, payload: dict[str, Any], ts: int
     ) -> None:

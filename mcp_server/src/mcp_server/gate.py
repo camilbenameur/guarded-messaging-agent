@@ -21,7 +21,8 @@ Outcomes of `SendGate.request_send`:
 Durability: a send is written to `send_queue` as ``sending`` before the bridge
 is called, and closed with its audit row in one transaction. If that fails, or
 the process dies, the row stays ``sending``: never sent again, and an auto send
-still counts against the rate limit.
+still counts against the rate limit. For an hour, a new request with the same
+text for the same chat is queued for a human instead of going out on its own.
 
 Concurrency: `approve` claims a queue row with a compare-and-set
 (`pending` -> `sending`) before calling the bridge, so two approvers can never
@@ -175,6 +176,17 @@ class SendGate:
                 chat_id,
                 text,
                 decision.reason + " — but no bridge configured; queued for manual release",
+                now,
+            )
+        # Held under `send_lock`, so an unclosed row is not one of ours in flight:
+        # it may have been delivered, and a caller told so may just ask again.
+        unclosed = self._store.find_unclosed_auto_send(chat_id, text, now - 3600)
+        if unclosed is not None:
+            return self._enqueue(
+                chat_id,
+                text,
+                f"{decision.reason} — but queued send {unclosed} has the same text and may "
+                "already have been delivered; check the chat before releasing",
                 now,
             )
         # Recorded before the call: a send that leaves is never unaccounted for.
