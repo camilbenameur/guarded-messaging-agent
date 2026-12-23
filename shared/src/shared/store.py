@@ -519,22 +519,33 @@ class Store:
         """
         row_ts = int(time.time()) if ts is None else ts
         with self._cursor() as cur:
-            cur.execute(
-                """
-                INSERT INTO audit_log (ts, action, chat_id, payload, approved_by)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (
-                    row_ts,
-                    action,
-                    chat_id,
-                    json.dumps(payload) if payload is not None else None,
-                    approved_by,
-                ),
-            )
-            lastrowid = cur.lastrowid
-            assert lastrowid is not None  # INSERT always assigns a rowid
-            return lastrowid
+            return self._insert_audit(cur, action, chat_id, payload, approved_by, row_ts)
+
+    @staticmethod
+    def _insert_audit(
+        cur: sqlite3.Cursor,
+        action: str,
+        chat_id: str | None,
+        payload: dict[str, Any] | None,
+        approved_by: str | None,
+        ts: int,
+    ) -> int:
+        cur.execute(
+            """
+            INSERT INTO audit_log (ts, action, chat_id, payload, approved_by)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                ts,
+                action,
+                chat_id,
+                json.dumps(payload) if payload is not None else None,
+                approved_by,
+            ),
+        )
+        lastrowid = cur.lastrowid
+        assert lastrowid is not None  # INSERT always assigns a rowid
+        return lastrowid
 
     def list_audit(
         self, chat_id: str | None = None, limit: int = 50
@@ -672,6 +683,74 @@ class Store:
                 (status, approved_by, sent_message_id, row_ts, queue_id, from_status),
             )
             return cur.rowcount > 0
+
+    # -- in-flight sends --------------------------------------------------------
+    # A send is recorded as a `sending` row *before* the bridge is called, and
+    # closed together with its audit row in one transaction. Whatever interrupts
+    # it leaves the row behind.
+
+    def begin_auto_send(self, chat_id: str, text: str, reason: str, ts: int) -> int:
+        with self._cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO send_queue (chat_id, text, reason, status, created_ts, approved_by)
+                VALUES (?, ?, ?, 'sending', ?, 'auto-policy')
+                """,
+                (chat_id, text, reason, ts),
+            )
+            lastrowid = cur.lastrowid
+            assert lastrowid is not None  # INSERT always assigns a rowid
+            return lastrowid
+
+    def count_auto_sends_in_flight(self, chat_id: str, since_ts: int) -> int:
+        """Auto sends not closed: under way, or cut short. They may have left,
+        so they count against the rate limit.
+        """
+        with self._cursor() as cur:
+            return int(
+                cur.execute(
+                    "SELECT COUNT(*) FROM send_queue WHERE status = 'sending' "
+                    "AND approved_by = 'auto-policy' AND chat_id = ? AND created_ts >= ?",
+                    (chat_id, since_ts),
+                ).fetchone()[0]
+            )
+
+    def finish_auto_send(
+        self, queue_id: int, chat_id: str, payload: dict[str, Any], ts: int
+    ) -> None:
+        """Delivered: the audit row replaces the in-flight row."""
+        with self._cursor() as cur:
+            cur.execute("DELETE FROM send_queue WHERE id = ?", (queue_id,))
+            self._insert_audit(cur, "send", chat_id, payload, "auto-policy", ts)
+
+    def requeue_auto_send(
+        self, queue_id: int, chat_id: str, payload: dict[str, Any], ts: int
+    ) -> None:
+        """Not delivered: the in-flight row waits for a human, like any queued send."""
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE send_queue SET status = 'pending', approved_by = NULL, reason = ? "
+                "WHERE id = ?",
+                (payload["reason"], queue_id),
+            )
+            self._insert_audit(cur, "send_queued", chat_id, payload, None, ts)
+
+    def finish_released_send(
+        self,
+        queue_id: int,
+        chat_id: str,
+        payload: dict[str, Any],
+        approved_by: str,
+        ts: int,
+    ) -> None:
+        """A released send was delivered: resolve its row and audit it."""
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE send_queue SET status = 'approved', approved_by = ?, "
+                "sent_message_id = ?, resolved_ts = ? WHERE id = ? AND status = 'sending'",
+                (approved_by, payload["message_id"], ts, queue_id),
+            )
+            self._insert_audit(cur, "send", chat_id, payload, approved_by, ts)
 
     # -- ingest cursor (see `ingest_cursor` migration above) ----
 
