@@ -227,6 +227,16 @@ def contains_money_or_credentials(text: str) -> str | None:
 # -- evaluation -----------------------------------------------------------------
 
 
+def _block(parent: dict, key: str) -> dict:
+    """A nested policy object. Absent means empty; anything that is not an
+    object (`[]`, `""`, `false`, `null`) is malformed, never "no rules".
+    """
+    value = parent.get(key, {})
+    if not isinstance(value, dict):
+        raise TypeError(f"{key} must be an object")
+    return value
+
+
 def evaluate(policy: Any, context: SendContext) -> Decision:
     """Evaluate `policy`; a policy the evaluator cannot interpret (wrong types
     in any field) is a hard ``deny`` instead of an exception, so a malformed
@@ -266,15 +276,18 @@ def _evaluate(policy: Any, context: SendContext) -> Decision:
         return Decision("queue", "policy mode is assisted — every send requires human approval")
 
     # mode == MODE_AUTO (auto-validated): auto only if *all* conditions hold.
-    auto_reply = policy.get("auto_reply") or {}
-    if not auto_reply.get("enabled", False):
+    auto_reply = _block(policy, "auto_reply")
+    enabled = auto_reply.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise TypeError("auto_reply.enabled must be true or false")
+    if not enabled:
         return Decision("queue", "auto_reply.enabled is false — queued for human approval")
 
     # Every rule below runs only if the policy asks for it, so the allow reason
     # lists the checks that really ran instead of claiming all of them did.
     ran: list[str] = []
 
-    never_when = auto_reply.get("never_when") or {}
+    never_when = _block(auto_reply, "never_when")
     if never_when.get("contains_money_or_credentials"):
         ran.append("money/credentials content")
         hit = contains_money_or_credentials(context.text)
@@ -296,7 +309,7 @@ def _evaluate(policy: Any, context: SendContext) -> Decision:
                 "never_when: first contact (no prior history with this chat) — auto blocked",
             )
 
-    allow_when = auto_reply.get("allow_when") or {}
+    allow_when = _block(auto_reply, "allow_when")
     sender_in = allow_when.get("sender_in")
     if sender_in is not None:
         ran.append("allowlist")
@@ -334,7 +347,7 @@ def _evaluate(policy: Any, context: SendContext) -> Decision:
                 f"allow_when: outside business hours ({hour:02d}h UTC) — queued",
             )
 
-    rate_limit = policy.get("rate_limit") or {}
+    rate_limit = _block(policy, "rate_limit")
     max_auto = rate_limit.get("max_auto_per_hour")
     if max_auto is not None:
         ran.append("rate limit")

@@ -256,7 +256,8 @@ def test_malformed_policies_fail_closed(tmp_path: Path, policy: Any, text: str, 
             "autovalidé",
             "autovalide",
         }
-        assert isinstance(policy["auto_reply"], dict) and policy["auto_reply"].get("enabled")
+        assert isinstance(policy["auto_reply"], dict)
+        assert policy["auto_reply"].get("enabled") is True
 
 
 @SETTINGS

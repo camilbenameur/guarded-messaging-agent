@@ -121,6 +121,21 @@ def test_malformed_policy_values_deny_instead_of_raising() -> None:
         assert "malformed policy" in decision.reason
 
 
+@pytest.mark.parametrize("junk", ["false", "true", 1, 0, "", None, [], {}])
+def test_enabled_that_is_not_a_boolean_denies(junk: object) -> None:
+    policy = {"mode": "auto", "auto_reply": {"enabled": junk}}
+    assert evaluate(policy, SendContext(chat_id="c", text="hi", now=0)).outcome == "deny"
+
+
+@pytest.mark.parametrize("junk", [[], "", False, None, 0, ["is_group"]])
+@pytest.mark.parametrize("key", ["auto_reply", "never_when", "allow_when", "rate_limit"])
+def test_policy_block_that_is_not_an_object_denies(key: str, junk: object) -> None:
+    policy: dict = {"mode": "auto", "auto_reply": {"enabled": True}}
+    target = policy["auto_reply"] if key in ("never_when", "allow_when") else policy
+    target[key] = junk
+    assert evaluate(policy, SendContext(chat_id="c", text="hi", now=0)).outcome == "deny"
+
+
 # -- boundaries ---------------------------------------------------------------------
 
 
