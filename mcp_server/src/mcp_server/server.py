@@ -47,6 +47,17 @@ logger = logging.getLogger(__name__)
 
 SERVER_NAME = "messaging-agent-mcp"
 STREAMABLE_HTTP_PATH = "/mcp"
+#: Longest text Telegram takes as one message.
+MAX_MESSAGE_CHARS = 4096
+
+
+def _is_peer_id(chat_id: str) -> bool:
+    """Whether `TelethonBridge` could address `chat_id` (a numeric peer id)."""
+    try:
+        int(chat_id)
+    except ValueError:
+        return False
+    return True
 
 
 def create_mcp_server(
@@ -61,6 +72,27 @@ def create_mcp_server(
     if draft_client is None:
         draft_client = build_default_draft_client()
     send_gate = SendGate(store, bridge=bridge)
+
+    def is_known_chat(chat_id: str) -> bool:
+        return store.get_chat(chat_id) is not None or bool(
+            store.list_messages(chat_id, limit=1)
+        )
+
+    def require_chat(chat_id: str) -> None:
+        if not is_known_chat(chat_id):
+            raise ToolError(f"unknown chat_id {chat_id!r}: use one from list_chats")
+
+    def unsendable(chat_id: str, text: str) -> str | None:
+        """Why this request could never be sent, or None. An unknown numeric id
+        is not a reason: a first contact goes to the queue like any send.
+        """
+        if not text.strip():
+            return "the text is empty"
+        if len(text) > MAX_MESSAGE_CHARS:
+            return f"the text is {len(text)} characters, over the {MAX_MESSAGE_CHARS} limit"
+        if not is_known_chat(chat_id) and not _is_peer_id(chat_id):
+            return f"unknown chat_id {chat_id!r}: use one from list_chats"
+        return None
 
     def thread_for_draft(chat_id: str, limit: int) -> list[dict[str, Any]]:
         """The last `limit` messages in reading order: the store lists them
@@ -89,6 +121,7 @@ def create_mcp_server(
         from list_chats or a search hit). Pass `before` (a message ts) to page
         further back into history.
         """
+        require_chat(chat_id)
         return store.list_messages(chat_id, before=before, limit=limit)
 
     @mcp.tool()
@@ -101,6 +134,8 @@ def create_mcp_server(
         or scoped to one via `chat_id` — instead of paging through
         list_messages looking for it by hand.
         """
+        if chat_id is not None:
+            require_chat(chat_id)
         return store.search(query, chat_id=chat_id, limit=limit)
 
     @mcp.tool()
@@ -142,6 +177,7 @@ def create_mcp_server(
         is send_message, which is gated). Returns the proposed text only; the
         attempt is recorded in the audit log.
         """
+        require_chat(chat_id)
         thread = thread_for_draft(chat_id, limit)
         draft = draft_client.draft_reply(thread, instructions)
         store.append_audit(
@@ -156,6 +192,7 @@ def create_mcp_server(
         conversation is going, or whether it needs attention, before deciding
         whether to draft a reply, summarize it, or escalate.
         """
+        require_chat(chat_id)
         thread = thread_for_draft(chat_id, limit)
         analysis = draft_client.analyze(thread)
         store.append_audit("analyze", chat_id, {"analysis": analysis.text})
@@ -167,6 +204,7 @@ def create_mcp_server(
         for "what did I miss" or daily-digest style requests instead of
         re-reading every message from list_messages yourself.
         """
+        require_chat(chat_id)
         thread = thread_for_draft(chat_id, limit)
         summary = draft_client.summarize(thread)
         store.append_audit("summarize", chat_id, {"summary": summary.text})
@@ -185,7 +223,11 @@ def create_mcp_server(
         Every outcome is audit-logged inside the gate. This is the ONLY
         sanctioned path to sending; never try to reach the bridge directly.
         """
-        result = send_gate.request_send(chat_id, text)
+        reason = unsendable(chat_id, text)
+        if reason is None:
+            result = send_gate.request_send(chat_id, text)
+        else:
+            result = send_gate.refuse_request(chat_id, text, reason)
         if result.status == "sent":
             return f"sent: message_id={result.message_id}"
         if result.status == "queued":

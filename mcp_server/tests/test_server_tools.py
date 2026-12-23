@@ -136,6 +136,47 @@ def test_server_without_a_bridge_queues_even_an_auto_policy_send(
     assert bridge.outbox == []
 
 
+@pytest.mark.parametrize(
+    ("chat_id", "text", "why"),
+    [
+        ("Alice", "yes", "unknown chat_id"),
+        ("chat-1", "  \n ", "empty"),
+        ("chat-1", "x" * 4097, "4096"),
+    ],
+)
+def test_a_send_that_could_never_leave_is_denied_instead_of_queued(
+    mcp: MCPServer, store: Store, bridge: FakeBridge, chat_id: str, text: str, why: str
+) -> None:
+    store.set_policy("chat-1", AUTO)
+    with pytest.raises(ToolError, match=f"send denied: .*{why}"):
+        call(mcp, "send_message", chat_id=chat_id, text=text)
+    assert bridge.outbox == [] and store.list_queued_sends() == []
+    assert [r["action"] for r in store.list_audit(chat_id=chat_id)] == ["send_denied"]
+
+
+def test_a_first_contact_by_peer_id_is_still_queued(mcp: MCPServer, store: Store) -> None:
+    (out,) = call(mcp, "send_message", chat_id="+33600000000", text="x" * 4096)
+    assert out.startswith("queued for human approval")
+
+
+@pytest.mark.parametrize(
+    ("tool", "args"),
+    [
+        ("list_messages", {}),
+        ("search_messages", {"query": "message"}),
+        ("draft_reply", {"instructions": "be brief"}),
+        ("analyze_conversation", {}),
+        ("summarize_chat", {}),
+    ],
+)
+def test_read_and_propose_tools_refuse_an_unknown_chat(
+    mcp: MCPServer, store: Store, tool: str, args: dict[str, str]
+) -> None:
+    with pytest.raises(ToolError, match="unknown chat_id"):
+        call(mcp, tool, chat_id="Alice", **args)
+    assert store.list_audit(chat_id="Alice") == []
+
+
 # -- propose tools: no send, one audit row each ---------------------------------------
 
 
