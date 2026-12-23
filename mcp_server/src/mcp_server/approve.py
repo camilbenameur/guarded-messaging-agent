@@ -69,14 +69,29 @@ def sanitize(value: object, limit: int | None = None) -> str:
     return "".join(out)
 
 
+def _recipient(chat: dict | None) -> str:
+    """Name and group flag of the target chat, from the store."""
+    if chat is None:
+        return " UNKNOWN CHAT"
+    name = f' name="{sanitize(chat["name"], 80)}"' if chat.get("name") else ""
+    group = {True: "yes", False: "no", None: "unknown"}[chat.get("is_group")]
+    return f"{name} group={group}"
+
+
 def _describe(store: Store, row: dict, text_limit: int) -> list[str]:
-    chat = store.get_chat(row["chat_id"])
-    name = f' name="{sanitize(chat["name"], 80)}"' if chat and chat.get("name") else ""
-    return [
-        f'[{int(row["id"])}] chat="{sanitize(row["chat_id"], 80)}"{name} '
-        f'queued_ts={int(row["created_ts"])} reason="{sanitize(row["reason"], 300)}"',
-        f'      text: "{sanitize(row["text"], text_limit)}"',
+    recipient = _recipient(store.get_chat(row["chat_id"]))
+    lines = [
+        f'[{int(row["id"])}] chat="{sanitize(row["chat_id"], 80)}"{recipient} '
+        f'queued_ts={int(row["created_ts"])} reason="{sanitize(row["reason"], 300)}"'
     ]
+    # The real transport gives an id and no title: what was last received there
+    # is what tells the approver who this is.
+    recent = store.list_messages(row["chat_id"], limit=50)  # newest first
+    incoming = next((m for m in recent if m["direction"] == "in"), None)
+    if incoming is not None:
+        lines.append(f'      last incoming: "{sanitize(incoming["content_text"], 120)}"')
+    lines.append(f'      text: "{sanitize(row["text"], text_limit)}"')
+    return lines
 
 
 def _build_bridge():

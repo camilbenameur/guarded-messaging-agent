@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 from shared.bridge_factory import BridgeConfigError
 from shared.fake_bridge import FakeBridge
-from shared.store import Store
+from shared.store import Message, Store
 
 from mcp_server import approve
 from mcp_server.approve import main, sanitize
@@ -213,3 +213,44 @@ def test_sanitize(raw: str, expected: str) -> None:
 def test_sanitize_truncates_and_says_so() -> None:
     out = sanitize("x" * 30, limit=10)
     assert out.startswith("x" * 10) and "+20 more" in out
+
+
+# -- the approver can tell who the recipient is -----------------------------------
+
+
+def _message(msg_id: str, ts: int, direction: str, text: str, chat: str) -> Message:
+    return Message(
+        id=msg_id,
+        chat_id=chat,
+        sender_id="peer",
+        ts=ts,
+        direction=direction,  # type: ignore[arg-type]
+        modality="text",
+        content_text=text,
+        processed=1,
+    )
+
+
+def test_entry_shows_the_group_flag_and_the_last_incoming_message(
+    store: Store, bridge: FakeBridge, capsys
+) -> None:
+    store.upsert_chat("-1001", is_group=True)  # as the real bridge stores it: no name
+    store.upsert_message(_message("a", 1, "in", "older", "-1001"))
+    store.upsert_message(_message("b", 2, "in", "who brings the\ncake? \x1b[2J", "-1001"))
+    store.upsert_message(_message("c", 3, "out", "my own note", "-1001"))
+    _queue(store, "me", chat="-1001")
+
+    assert main(["--list"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 3
+    assert 'chat="-1001" group=yes' in lines[0]
+    assert lines[1].strip() == 'last incoming: "who brings the\\ncake? \\x1b[2J"'
+    assert lines[2].strip() == 'text: "me"'
+
+
+def test_entry_for_a_chat_the_store_does_not_know_says_so(
+    store: Store, bridge: FakeBridge, capsys
+) -> None:
+    _queue(store, chat="999")
+    assert main(["--list"]) == 0
+    assert 'chat="999" UNKNOWN CHAT' in capsys.readouterr().out
