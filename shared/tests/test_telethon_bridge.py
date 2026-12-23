@@ -8,11 +8,16 @@ from pathlib import Path
 
 import pytest
 
-from shared.bridge import BridgeEvent, MediaUnavailable
+from shared.bridge import (
+    BridgeEvent,
+    MediaUnavailable,
+    SendNotDelivered,
+)
 from shared.fake_bridge import UnknownCursorError
 from shared.fake_telethon import FakeChat, FakeMessage, FakeTelegramClient, file_info
 from shared.telethon_bridge import (
     BridgeAuthError,
+    BridgeError,
     BridgeRateLimited,
     TelethonBridge,
     make_event_id,
@@ -569,3 +574,69 @@ def test_the_time_limit_does_not_cut_a_flood_wait_short():
         request_timeout=0.1,
     )
     assert len(bridge.poll(None)) == 5
+
+
+def test_message_landing_during_a_poll_in_a_chat_already_read_is_not_lost():
+    clock = [NOW]
+
+    class LateMessages(FakeTelegramClient):
+        landed = False
+
+        async def iter_messages(self, entity, **kw):
+            if entity == 2 and not self.landed:  # chat 1 has been read already
+                self.landed = True
+                self.chats[1].messages.append(FakeMessage(2, NOW + 100, "landed in 1"))
+                self.chats[2].messages.append(FakeMessage(2, NOW + 200, "landed in 2"))
+                clock[0] = NOW + 600
+            async for message in super().iter_messages(entity, **kw):
+                yield message
+
+    client = LateMessages(
+        [FakeChat(1, [FakeMessage(1, T0, "one")]), FakeChat(2, [FakeMessage(1, T0 + 1, "two")])]
+    )
+    bridge = TelethonBridge(
+        1, "h", "x", client_factory=lambda: client, clock=lambda: clock[0]
+    )
+
+    first = bridge.poll(None)
+    second = bridge.poll(first[-1].id)
+
+    assert [e.text for e in first + second] == ["one", "two", "landed in 1", "landed in 2"]
+
+
+def test_a_run_of_service_messages_does_not_stall_the_poll():
+    joins = [FakeMessage(i, T0 + i, action=object()) for i in range(1, 6)]
+    group = FakeChat(-1001, joins, is_user=False, is_group=True)
+    alice = FakeChat(42, [FakeMessage(1, T0 + 100, "after the joins")])
+    bridge, _ = make_bridge(FakeTelegramClient([group, alice]), per_chat_limit=4)
+
+    assert [e.text for e in bridge.poll(None)] == ["after the joins"]
+
+
+def test_poll_asks_for_no_pause_between_history_requests():
+    waits = []
+
+    class Recording(FakeTelegramClient):
+        async def iter_messages(self, entity, **kw):
+            waits.append(kw.get("wait_time"))
+            async for message in super().iter_messages(entity, **kw):
+                yield message
+
+    bridge, _ = make_bridge(Recording([FakeChat(42, [FakeMessage(1, T0, "one")])]))
+
+    assert [e.text for e in bridge.poll(None)] == ["one"]
+    assert waits == [0]
+
+
+def test_a_reply_without_the_message_is_an_unknown_outcome():
+    class NoMessage(FakeTelegramClient):
+        async def send_message(self, entity, text, link_preview=True):
+            await super().send_message(entity, text, link_preview)
+
+    client = NoMessage([FakeChat(42, [])])
+    bridge, _ = make_bridge(client)
+
+    with pytest.raises(BridgeError) as raised:
+        bridge.send_text("42", "hello")
+    assert not isinstance(raised.value, SendNotDelivered)  # the gate reads it as unknown
+    assert client.sent == [(42, "hello")]

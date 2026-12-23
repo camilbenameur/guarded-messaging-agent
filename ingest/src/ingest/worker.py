@@ -62,6 +62,11 @@ _PLACEHOLDER_TEXT: dict[str, str] = {
     "audio": "[voice note]",
     "image": "[image]",
 }
+# Stored when a row can never be derived (see `_is_permanent`).
+_FAILED_TEXT: dict[str, str] = {
+    "audio": "[voice note: transcription failed]",
+    "image": "[image: captioning failed]",
+}
 _DERIVED_MODALITIES = frozenset(_PLACEHOLDER_TEXT)  # {"audio", "image"}
 _ATTACHMENT_MODALITIES = frozenset({"doc", "video"})
 
@@ -346,7 +351,7 @@ class Worker:
         placeholder = _PLACEHOLDER_TEXT[row["modality"]]
         meta = row.get("media_meta")
         if row["content_text"] == _with_caption(placeholder, meta):
-            failed = f"{placeholder[:-1]}: processing failed]"
+            failed = _FAILED_TEXT[row["modality"]]
             self.store.finish_processing(row["id"], _with_caption(failed, meta))
         else:
             self.store.mark_processed(row["id"])

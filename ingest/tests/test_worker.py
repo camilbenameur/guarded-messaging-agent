@@ -523,7 +523,7 @@ class _FailingVision:
 @pytest.mark.parametrize(
     ("error", "content", "processed"),
     [
-        (_ApiError(400, "Could not process image"), "[image: processing failed]", 1),
+        (_ApiError(400, "Could not process image"), "[image: captioning failed]", 1),
         (_ApiError(500, "overloaded"), "[image]", 0),
     ],
 )
@@ -564,7 +564,7 @@ def test_a_missing_media_file_is_abandoned_without_stopping_the_pass(
     (media_dir / "evt-002").unlink()
     worker.process_pending()
 
-    assert store.get_message("evt-002")["content_text"] == "[voice note: processing failed]"
+    assert store.get_message("evt-002")["content_text"] == "[voice note: transcription failed]"
     assert store.list_pending(modality="audio") == []
 
 
@@ -812,3 +812,101 @@ def test_one_pass_is_bounded(bridge: FakeBridge, store: Store, media_dir: Path) 
 
     assert worker.process_pending() == 50
     assert worker.process_pending() == 10
+
+
+def _telegram_bridge(client, **kwargs):
+    from shared.telethon_bridge import TelethonBridge
+
+    return TelethonBridge(
+        1, "h", "unused", client_factory=lambda: client, clock=lambda: 1_800_000_000, **kwargs
+    )
+
+
+def test_oversized_voice_note_does_not_stop_ingestion(store: Store, media_dir: Path) -> None:
+    pytest.importorskip("telethon")
+    from shared.fake_telethon import FakeChat, FakeMessage, FakeTelegramClient, file_info
+
+    t0 = 1_800_000_000 - 3600
+    huge = FakeMessage(2, t0 + 10, voice=object(), file=file_info(size=10**9))
+    client = FakeTelegramClient(
+        [
+            FakeChat(7, [FakeMessage(1, t0, "one"), huge, FakeMessage(3, t0 + 20, "two")]),
+            FakeChat(42, [FakeMessage(1, t0 + 30, "unrelated")]),
+        ]
+    )
+    worker = _worker(_telegram_bridge(client), store, media_dir, stt=_FakeStt())  # type: ignore[arg-type]
+
+    assert worker.run_once() == 4
+    assert worker.run_once() == 0
+    worker.reprocess("audio")  # a row with no media must not be queued again
+    assert worker.process_pending() == 0
+
+    rows = {r["content_text"]: r for r in store.list_messages("7", limit=10)}
+    assert set(rows) == {"one", "[voice note: too large]", "two"}
+    assert rows["[voice note: too large]"]["processed"] == 1
+    assert rows["[voice note: too large]"]["media_path"] is None
+    assert [r["content_text"] for r in store.list_messages("42", limit=10)] == ["unrelated"]
+
+
+def test_a_failing_event_does_not_rewind_the_cursor(
+    bridge: FakeBridge, store: Store, media_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def offline(media_ref: str) -> bytes:
+        raise ConnectionError("offline")
+
+    monkeypatch.setattr(bridge, "download_media", offline)
+    worker = _worker(bridge, store, media_dir)
+    first_media = next(i for i, e in enumerate(bridge.events) if e.modality == "audio")
+
+    with pytest.raises(ConnectionError):
+        worker.run_once()
+
+    assert store.get_cursor(worker.cursor_key) == bridge.events[first_media - 1].id
+
+
+class _RaisingVision:
+    def __init__(self, error: Exception) -> None:
+        self.error = error
+
+    def caption(self, image_bytes: bytes, context: str) -> Caption:
+        raise self.error
+
+
+@pytest.mark.parametrize(
+    ("error", "stored_as_failed"),
+    [
+        (_ApiError(400, "Could not process image"), True),
+        (_ApiError(400, "Your credit balance is too low"), False),
+        (_ApiError(529, "Overloaded"), False),
+    ],
+)
+def test_a_failing_row_does_not_stop_the_newer_ones(
+    bridge: FakeBridge, store: Store, media_dir: Path, error: Exception, stored_as_failed: bool
+) -> None:
+    worker = _worker(bridge, store, media_dir, stt=_FakeStt(), vision=_RaisingVision(error))
+    worker.run_once()
+
+    worker.process_pending()
+
+    pending = {r["modality"] for r in store.list_pending()}
+    assert "audio" not in pending  # every voice note was still transcribed
+    image = store.get_message("evt-004")
+    assert image is not None
+    if stored_as_failed:
+        assert (image["content_text"], image["processed"]) == ("[image: captioning failed]", 1)
+    else:
+        assert (image["content_text"], image["processed"]) == ("[image]", 0)
+
+
+def test_a_missing_media_file_is_marked_failed_and_the_rest_goes_on(
+    bridge: FakeBridge, store: Store, media_dir: Path
+) -> None:
+    worker = _worker(bridge, store, media_dir, stt=_FakeStt(), vision=_FakeVision())
+    worker.run_once()
+    (media_dir / "evt-002").unlink()  # the oldest pending row
+
+    worker.process_pending()
+
+    assert store.list_pending() == []
+    gone = store.get_message("evt-002")
+    assert gone is not None and gone["content_text"] == "[voice note: transcription failed]"

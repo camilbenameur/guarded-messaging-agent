@@ -439,13 +439,19 @@ class TelethonBridge:
         flood = _flood_error_type()
         limit = self.max_flood_wait if max_wait is None else min(max_wait, self.max_flood_wait)
         attempt = 0
+        slept = 0.0
         while True:
             try:
                 return await factory()
             except flood as exc:
                 wait = float(getattr(exc, "seconds", 0)) + 1.0
                 attempt += 1
-                if wait > limit or attempt > self.max_flood_retries:
+                slept += wait
+                if (
+                    wait > limit
+                    or attempt > self.max_flood_retries
+                    or (max_wait is not None and slept > max_wait)  # a send: in total
+                ):
                     raise BridgeRateLimited(wait) from exc
                 logger.warning("telegram.flood_wait", extra={"seconds": wait, "attempt": attempt})
                 await self._sleep(wait)
@@ -599,4 +605,6 @@ class TelethonBridge:
 
         # A flood-wait means "not sent", so retrying is safe; a long one is not slept on.
         sent = await self._retry(send, self.send_wait)
+        if sent is None:  # Telethon found no message in the reply to its request
+            raise BridgeError("Telegram accepted the request but returned no message")
         return make_event_id(_msg_ts(sent), str(chat_id), int(sent.id))

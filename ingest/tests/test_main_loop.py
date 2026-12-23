@@ -112,3 +112,31 @@ def test_the_old_single_cursor_is_taken_over_by_telegram(start, tmp_path):
     worker = start("telegram")
     assert worker.cursor_key == "telegram"
     assert worker.store.get_cursor("telegram") == "tg.1700000000.42.7"
+
+
+@pytest.mark.parametrize(
+    ("saved", "resumes_from"),
+    [("evt-013", None), ("tg.1800000000.42.7", "tg.1800000000.42.7")],
+)
+def test_telegram_ignores_the_fake_bridge_cursor_but_keeps_its_own(
+    tmp_path, monkeypatch, saved, resumes_from
+):
+    db = tmp_path / "messages.db"
+    Store(db).set_cursor("default", saved)
+    env = {
+        "BRIDGE": "telegram",
+        "TELEGRAM_API_ID": "1",
+        "TELEGRAM_API_HASH": "h",
+        "STORE_DB_PATH": str(db),
+        "MEDIA_DIR": str(tmp_path / "media"),
+        "ANTHROPIC_API_KEY": "",
+    }
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    workers = []
+    monkeypatch.setattr("ingest.__main__.run", lambda worker, interval: workers.append(worker))
+
+    assert main() == 0
+
+    [worker] = workers
+    assert worker.store.get_cursor(worker.cursor_key) == resumes_from

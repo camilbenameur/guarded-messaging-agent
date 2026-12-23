@@ -256,7 +256,9 @@ def test_an_error_after_delivery_says_it_may_have_been_sent(store, bridge, clien
         res = gate.approve(res.queue_id)
     assert client.sent == [(42, "ok merci")]
     assert "may have been delivered" in res.reason
-    assert "may have been delivered" in store.get_queued_send(res.queue_id)["reason"]
+    assert store.get_queued_send(res.queue_id)["status"] == "sending"
+    assert gate.approve(res.queue_id).status == "denied"
+    assert client.sent == [(42, "ok merci")]
 
 
 def test_a_release_that_may_have_been_sent_keeps_why_it_was_held(store, bridge, client):
@@ -267,8 +269,108 @@ def test_a_release_that_may_have_been_sent_keeps_why_it_was_held(store, bridge, 
     gate = make_gate(store, bridge)
     queued = gate.request_send("42", "ok merci")
     held_for = store.get_queued_send(queued.queue_id)["reason"]
-    gate.approve(queued.queue_id)
-    gate.approve(queued.queue_id)  # a second failure does not pile up warnings
-    reason = store.get_queued_send(queued.queue_id)["reason"]
-    assert reason.startswith("may have been delivered") and reason.endswith(held_for)
-    assert reason.count("may have been delivered") == 1
+    first = gate.approve(queued.queue_id)
+    assert "may have been delivered" in first.reason
+    assert gate.approve(queued.queue_id).status == "denied"
+    row = store.get_queued_send(queued.queue_id)
+    assert row["status"] == "sending" and row["reason"] == held_for
+
+
+class _DeliversThenFails(FakeTelegramClient):
+    """The message reaches the chat, then something breaks."""
+
+    reply_error: Exception | None = None
+    disconnect_error: Exception | None = None
+
+    async def send_message(self, entity, text, link_preview=True):
+        message = await super().send_message(entity, text, link_preview)
+        if self.reply_error is not None:
+            raise self.reply_error
+        return message
+
+    async def disconnect(self):
+        await super().disconnect()
+        if self.disconnect_error is not None:
+            raise self.disconnect_error
+
+
+def _failing_gate(store, **errors) -> tuple[SendGate, _DeliversThenFails]:
+    client = _DeliversThenFails([FakeChat(42, [FakeMessage(1, BASE_TS, "hi", sender_id=42)])])
+    for name, error in errors.items():
+        setattr(client, name, error)
+    bridge = TelethonBridge(1, "h", "x", client_factory=lambda: client, sleep=_NoSleep())
+    return make_gate(store, bridge), client
+
+
+def test_a_failed_disconnect_after_delivery_is_still_a_send(store):
+    gate, client = _failing_gate(store, disconnect_error=OSError("disk full"))
+    queued = gate.request_send("42", "hello")
+    assert gate.approve(queued.queue_id).status == "sent"
+    assert gate.approve(queued.queue_id).status == "denied"
+    assert client.sent == [(42, "hello")]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [ConnectionError("lost"), ValueError("Request was unsuccessful 5 time(s)")],
+)
+def test_a_lost_reply_is_never_sent_again_by_a_release(store, error):
+    gate, client = _failing_gate(store, reply_error=error)
+    queued = gate.request_send("42", "hello")
+
+    first = gate.approve(queued.queue_id)
+    assert first.status == "denied" and "may have been delivered" in first.reason
+    assert gate.approve(queued.queue_id).status == "denied"
+
+    assert client.sent == [(42, "hello")]
+    assert store.get_queued_send(queued.queue_id)["status"] == "sending"
+    assert [r["action"] for r in store.list_audit()][:2] == ["approve_denied", "send_failed"]
+
+
+def test_a_lost_reply_on_an_auto_send_is_not_queued_and_uses_the_budget(store):
+    policy = auto_policy()
+    policy["rate_limit"]["max_auto_per_hour"] = 1
+    store.set_policy("42", policy)
+    gate, client = _failing_gate(store, reply_error=ConnectionError("lost"))
+
+    first = gate.request_send("42", "ok")
+    assert first.status == "denied" and "may have been delivered" in first.reason
+    assert gate.list_pending() == []
+    assert gate.request_send("42", "ok").status == "queued"  # rate limit
+    assert client.sent == [(42, "ok")]
+
+
+def test_a_long_flood_wait_queues_the_send_instead_of_blocking(store, client):
+    client.flood = {"send_message": [60]}
+    bridge = TelethonBridge(1, "h", "x", client_factory=lambda: client, sleep=_NoSleep())
+    store.set_policy("42", auto_policy())
+
+    result = make_gate(store, bridge).request_send("42", "ok")
+
+    assert result.status == "queued" and "BridgeRateLimited" in result.reason
+    assert client.sent == []
+
+
+def test_a_busy_session_queues_the_send_instead_of_blocking(store, client, tmp_path):
+    fcntl = pytest.importorskip("fcntl")
+    session = tmp_path / "s.session"
+    bridge = TelethonBridge(1, "h", session, client_factory=lambda: client, sleep=_NoSleep())
+    bridge._use_lock = True  # off with a fake client by default
+    bridge.send_wait = 0.3
+    store.set_policy("42", auto_policy())
+    gate = make_gate(store, bridge)
+    results = []
+    sender = threading.Thread(
+        target=lambda: results.append(gate.request_send("42", "ok")), daemon=True
+    )
+
+    with open(tmp_path / "s.session.lock", "a") as held:  # the ingest worker's lock
+        fcntl.flock(held, fcntl.LOCK_EX)
+        sender.start()
+        sender.join(timeout=5)
+        blocked = sender.is_alive()
+    sender.join(timeout=5)
+
+    assert not blocked
+    assert results[0].status == "queued" and "BridgeBusy" in results[0].reason
+    assert client.sent == []
