@@ -256,13 +256,19 @@ class Worker:
         """
         updated = 0
         for row in self.store.list_pending(modality=modality):
-            if row["modality"] == "audio" and self.stt is not None:
-                self._process_audio_row(row)
-                updated += 1
-            elif row["modality"] == "image" and self.vision is not None:
-                if self._process_image_row(row):
+            try:
+                if row["modality"] == "audio" and self.stt is not None:
+                    self._process_audio_row(row)
                     updated += 1
-            # else: no hook configured for this row's modality — stays pending.
+                elif row["modality"] == "image" and self.vision is not None:
+                    if self._process_image_row(row):
+                        updated += 1
+                # else: no hook configured for this row's modality — stays pending.
+            except FileNotFoundError:
+                # The media file was deleted since (an old row queued again by
+                # `--reprocess`): keep its text instead of failing every pass on it.
+                logger.warning("worker.media_missing id=%s", row["id"])
+                self.store.mark_processed(row["id"])
         return updated
 
     def reprocess(self, modality: Modality) -> int:

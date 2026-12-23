@@ -268,7 +268,7 @@ Optional. Everything above works without it. This reads **your own account's** c
 
 The compose file mounts `./data/telegram` read-write into both containers (Telethon updates the session file, and the MCP server needs it to send after approval). Chat ids in the store are Telegram peer ids (users and groups by id, supergroups as `-100...`); policies and allowlists are keyed on them. Broadcast channels are skipped unless `TELEGRAM_INCLUDE_CHANNELS=1`. Use a throwaway or low-stakes account first.
 
-A voice note that cannot be transcribed is stored as `[voice note: transcription failed]` and the worker's log line gives the cause. Once it is fixed (network, disk space, `WHISPER_MODEL`), queue every voice note again with `docker compose run --rm ingest python -m ingest --reprocess audio`; the running worker transcribes them on its next poll.
+A voice note that cannot be transcribed is stored as `[voice note: transcription failed]` and the worker's log line gives the cause. Once it is fixed (network, disk space, or `WHISPER_MODEL` in `.env`, which needs `docker compose up -d ingest` to reach the worker), queue every voice note again with `docker compose run --rm ingest python -m ingest --reprocess audio`; the running worker transcribes them on its next poll.
 
 Set `ANTHROPIC_API_KEY` in `.env` (see `.env.example`) to switch from mocks to real captions (`CAPTION_MODEL`) and real drafts (`DRAFT_MODEL`). Approve or reject queued sends from the console (`docker compose exec mcp python -m mcp_server.approve <id>`, or `--reject <id>`).
 
