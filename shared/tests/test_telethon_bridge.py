@@ -289,6 +289,20 @@ def test_flood_wait_on_send_retries_and_sends_once():
     assert parse_event_id(mid)[1:] == ("42", 9001)
 
 
+def test_a_disconnect_error_after_delivery_does_not_fail_the_send():
+    class BrokenDisconnect(FakeTelegramClient):
+        async def disconnect(self) -> None:
+            await super().disconnect()
+            raise OSError("session file is locked")
+
+    client = BrokenDisconnect(scenario_chats())
+    bridge, _ = make_bridge(client)
+
+    # An error here would keep the row pending, and approving it again sends twice.
+    assert parse_event_id(bridge.send_text("42", "hello"))[1] == "42"
+    assert client.sent == [(42, "hello")]
+
+
 def test_send_text_validates_input():
     client = FakeTelegramClient([FakeChat(42, [FakeMessage(1, T0, "x")])])
     bridge, _ = make_bridge(client)

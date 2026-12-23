@@ -329,7 +329,12 @@ class TelethonBridge:
                 return await work(self._client)
             finally:
                 if not self.keep_connected:
-                    await self._disconnect()
+                    try:
+                        await self._disconnect()
+                    except Exception:
+                        # The work is done (maybe a message is delivered): failing now
+                        # would report it as failed and invite a second send.
+                        logger.warning("telegram.disconnect_failed", exc_info=True)
         finally:
             if lock is not None:
                 lock.close()  # releases the flock
