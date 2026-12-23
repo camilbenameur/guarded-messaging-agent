@@ -496,3 +496,60 @@ def test_a_failing_event_does_not_rewind_the_cursor(
         worker.run_once()
 
     assert store.get_cursor(worker.cursor_key) == bridge.events[first_media - 1].id
+
+
+# -- one failing row must not stop the others ------------------------------------
+
+
+class _ApiError(Exception):
+    def __init__(self, status_code: int, message: str) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class _RaisingVision:
+    def __init__(self, error: Exception) -> None:
+        self.error = error
+
+    def caption(self, image_bytes: bytes, context: str) -> Caption:
+        raise self.error
+
+
+@pytest.mark.parametrize(
+    ("error", "stored_as_failed"),
+    [
+        (_ApiError(400, "Could not process image"), True),
+        (_ApiError(400, "Your credit balance is too low"), False),
+        (_ApiError(529, "Overloaded"), False),
+    ],
+)
+def test_a_failing_row_does_not_stop_the_newer_ones(
+    bridge: FakeBridge, store: Store, media_dir: Path, error: Exception, stored_as_failed: bool
+) -> None:
+    worker = _worker(bridge, store, media_dir, stt=_FakeStt(), vision=_RaisingVision(error))
+    worker.run_once()
+
+    worker.process_pending()
+
+    pending = {r["modality"] for r in store.list_pending()}
+    assert "audio" not in pending  # every voice note was still transcribed
+    image = store.get_message("evt-004")
+    assert image is not None
+    if stored_as_failed:
+        assert (image["content_text"], image["processed"]) == ("[image: captioning failed]", 1)
+    else:
+        assert (image["content_text"], image["processed"]) == ("[image]", 0)
+
+
+def test_a_missing_media_file_is_marked_failed_and_the_rest_goes_on(
+    bridge: FakeBridge, store: Store, media_dir: Path
+) -> None:
+    worker = _worker(bridge, store, media_dir, stt=_FakeStt(), vision=_FakeVision())
+    worker.run_once()
+    (media_dir / "evt-002").unlink()  # the oldest pending row
+
+    worker.process_pending()
+
+    assert store.list_pending() == []
+    gone = store.get_message("evt-002")
+    assert gone is not None and gone["content_text"] == "[voice note: transcription failed]"

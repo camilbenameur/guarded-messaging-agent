@@ -61,6 +61,11 @@ _PLACEHOLDER_TEXT: dict[str, str] = {
     "audio": "[voice note]",
     "image": "[image]",
 }
+# Stored when a row can never be derived (see `_is_permanent`).
+_FAILED_TEXT: dict[str, str] = {
+    "audio": "[voice note: transcription failed]",
+    "image": "[image: captioning failed]",
+}
 _DERIVED_MODALITIES = frozenset(_PLACEHOLDER_TEXT)  # {"audio", "image"}
 _ATTACHMENT_MODALITIES = frozenset({"doc", "video"})
 
@@ -88,6 +93,21 @@ class Caption:
     text: str
     ocr: str | None = None
     confidence: float | None = None
+
+
+class _MediaMissing(FileNotFoundError):
+    """A pending row whose stored media is gone."""
+
+
+def _is_permanent(exc: Exception) -> bool:
+    """Whether retrying this row can never succeed: its media is gone, or the
+    API refused the image itself. Any other error (outage, rate limit, key,
+    model id, credit) leaves the row pending.
+    """
+    if isinstance(exc, _MediaMissing):
+        return True
+    # A 400 that is not about the image (no credit left) must not fail the row.
+    return getattr(exc, "status_code", None) == 400 and "image" in str(exc).lower()
 
 
 class SttHook(Protocol):
@@ -253,17 +273,28 @@ class Worker:
         `process_pending()` call (this instance once the cap is raised, or a
         fresh instance/process) without re-captioning already-processed rows.
 
+        A row that raises never stops the ones after it: it is marked with a
+        failure text if the error is permanent, and stays pending otherwise.
+
         Returns the number of rows updated.
         """
         updated = 0
         for row in self.store.list_pending(modality=modality):
-            if row["modality"] == "audio" and self.stt is not None:
-                self._process_audio_row(row)
-                updated += 1
-            elif row["modality"] == "image" and self.vision is not None:
-                if self._process_image_row(row):
+            try:
+                if row["modality"] == "audio" and self.stt is not None:
+                    self._process_audio_row(row)
                     updated += 1
-            # else: no hook configured for this row's modality — stays pending.
+                elif row["modality"] == "image" and self.vision is not None:
+                    if self._process_image_row(row):
+                        updated += 1
+                # else: no hook configured for this row's modality — stays pending.
+            except Exception as exc:
+                logger.warning(
+                    "worker.derivation_failed", extra={"row_id": row["id"], "error": str(exc)}
+                )
+                if _is_permanent(exc):
+                    self.store.finish_processing(row["id"], _FAILED_TEXT[row["modality"]])
+                    updated += 1
         return updated
 
     def reprocess(self, modality: Modality) -> int:
@@ -326,8 +357,11 @@ class Worker:
     def _read_media(row: dict[str, Any]) -> bytes:
         media_path = row.get("media_path")
         if not media_path:
-            raise ValueError(f"message {row['id']!r} is pending but has no media_path")
-        return Path(media_path).read_bytes()
+            raise _MediaMissing(f"message {row['id']!r} is pending but has no media_path")
+        try:
+            return Path(media_path).read_bytes()
+        except FileNotFoundError as exc:
+            raise _MediaMissing(str(exc)) from exc
 
 
 def _attachment_name(event: BridgeEvent) -> str:
