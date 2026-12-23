@@ -33,7 +33,7 @@ Design points
   `(ts, chat, message id)` is strictly greater than the cursor's, oldest first.
   A malformed cursor raises `UnknownCursorError`.
 - **First run does not backfill the whole account.** With no cursor it looks back
-  `backfill_days` (default 7) and at most `per_chat_limit` messages per chat.
+  `backfill_days` (default 7) and at most `per_chat_limit` events per chat.
 
 Event mapping: text -> `text`; voice note -> `audio`; photo -> `image`; video,
 video note, GIF -> `video`; any other file -> `doc`. A caption goes in
@@ -397,26 +397,28 @@ class TelethonBridge:
             chat_id = str(dialog.id)
             is_group = bool(getattr(dialog, "is_group", False))
 
-            async def fetch(entity=dialog.entity) -> list[Any]:
-                return [
-                    m
-                    async for m in client.iter_messages(
-                        entity, offset_date=offset, reverse=True, limit=self.per_chat_limit
-                    )
-                ]
+            async def fetch(
+                entity=dialog.entity, chat_id=chat_id, is_group=is_group
+            ) -> list[tuple[Key, BridgeEvent]]:
+                found: list[tuple[Key, BridgeEvent]] = []
+                # No `limit` on the iterator: `per_chat_limit` counts new events, or a
+                # run of skipped messages would fill it and stall the cursor for good.
+                async for msg in client.iter_messages(entity, offset_date=offset, reverse=True):
+                    key: Key = (_msg_ts(msg), chat_id, int(msg.id))
+                    if cursor is not None and key <= cursor:
+                        continue
+                    ev = message_to_event(msg, chat_id, is_group=is_group)
+                    if ev is not None:
+                        found.append((key, ev))
+                        if len(found) >= self.per_chat_limit:
+                            break
+                return found
 
-            msgs = await self._retry(fetch)
-            last_seen: Key | None = None
-            for msg in msgs:
-                key: Key = (_msg_ts(msg), chat_id, int(msg.id))
-                last_seen = key
-                if cursor is not None and key <= cursor:
-                    continue
-                ev = message_to_event(msg, chat_id, is_group=is_group)
-                if ev is not None:
-                    collected.append((key, ev))
-            if len(msgs) >= self.per_chat_limit and last_seen is not None:
-                horizon = last_seen if horizon is None else min(horizon, last_seen)
+            found = await self._retry(fetch)
+            collected.extend(found)
+            if found and len(found) >= self.per_chat_limit:
+                last_key = found[-1][0]
+                horizon = last_key if horizon is None else min(horizon, last_key)
 
         collected.sort(key=lambda kv: kv[0])
         if horizon is not None:  # a limited chat may have more: don't skip past its tail

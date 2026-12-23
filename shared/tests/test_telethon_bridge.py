@@ -199,6 +199,20 @@ def test_per_chat_limit_never_skips_a_chats_tail():
     assert seen == [f"b{i}" for i in range(1, 11)] + ["q"]
 
 
+def test_skipped_messages_do_not_fill_the_per_chat_limit():
+    service = [FakeMessage(i, T0 + i, action=object()) for i in range(2, 7)]
+    chats = [
+        FakeChat(42, [FakeMessage(1, T0, "before"), *service, FakeMessage(7, T0 + 10, "after")]),
+        FakeChat(43, [FakeMessage(1, T0 + 20, "elsewhere")]),
+    ]
+    bridge, _ = make_bridge(FakeTelegramClient(chats), per_chat_limit=3)
+
+    events = bridge.poll(None)
+
+    assert [e.text for e in events] == ["before", "after", "elsewhere"]
+    assert bridge.poll(events[-1].id) == []
+
+
 def test_bad_cursor_raises():
     bridge, _ = make_bridge(FakeTelegramClient([]))
     with pytest.raises(UnknownCursorError):
