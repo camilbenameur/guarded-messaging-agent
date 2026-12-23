@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 from shared.bridge import MediaTooLarge, MediaUnavailable
 from shared.fake_bridge import FakeBridge
-from shared.store import Store
+from shared.store import Message, Store
 
 from ingest.worker import Caption, Transcript, Worker
 
@@ -496,6 +496,92 @@ def test_process_pending_can_be_scoped_to_one_modality(
     image_msg = store.get_message("evt-004")
     assert image_msg is not None
     assert image_msg["processed"] == 0
+
+
+# -- failures stay on their row ------------------------------------------------
+
+
+class _ApiError(Exception):
+    def __init__(self, status_code: int, message: str) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class _FailingVision:
+    """Raises `error` on its first `failures` calls."""
+
+    def __init__(self, error: Exception, failures: int = 1) -> None:
+        self.error, self.failures, self.calls = error, failures, 0
+
+    def caption(self, image_bytes: bytes, context: str) -> Caption:
+        self.calls += 1
+        if self.calls <= self.failures:
+            raise self.error
+        return Caption(text="a description")
+
+
+@pytest.mark.parametrize(
+    ("error", "content", "processed"),
+    [
+        (_ApiError(400, "Could not process image"), "[image: processing failed]", 1),
+        (_ApiError(500, "overloaded"), "[image]", 0),
+    ],
+)
+def test_one_failing_image_does_not_block_the_others(
+    bridge: FakeBridge, store: Store, media_dir: Path, error, content, processed
+) -> None:
+    worker = _worker(bridge, store, media_dir, stt=_FakeStt(), vision=_FailingVision(error))
+    worker.run_once()
+    worker.process_pending()
+
+    first = store.get_message("evt-004")
+    assert first is not None
+    assert (first["content_text"], first["processed"]) == (content, processed)
+    assert [r["id"] for r in store.list_pending()] == ([] if processed else ["evt-004"])
+
+
+@pytest.mark.parametrize(
+    "error",
+    [_ApiError(401, "bad key"), _ApiError(400, "Your credit balance is too low")],
+)
+def test_an_account_wide_api_error_leaves_images_pending_and_calls_once(
+    bridge: FakeBridge, store: Store, media_dir: Path, error
+) -> None:
+    vision = _FailingVision(error, failures=99)
+    worker = _worker(bridge, store, media_dir, stt=_FakeStt(), vision=vision)
+    worker.run_once()
+    worker.process_pending()
+
+    assert vision.calls == 1
+    assert {r["modality"] for r in store.list_pending()} == {"image"}
+
+
+def test_a_missing_media_file_is_abandoned_without_stopping_the_pass(
+    bridge: FakeBridge, store: Store, media_dir: Path
+) -> None:
+    worker = _worker(bridge, store, media_dir, stt=_FakeStt())
+    worker.run_once()
+    (media_dir / "evt-002").unlink()
+    worker.process_pending()
+
+    assert store.get_message("evt-002")["content_text"] == "[voice note: processing failed]"
+    assert store.list_pending(modality="audio") == []
+
+
+def test_a_capped_image_backlog_does_not_hide_newer_voice_notes(
+    bridge: FakeBridge, store: Store, media_dir: Path
+) -> None:
+    for n in range(1000):  # a full `list_pending` page, older than the scenario
+        store.upsert_message(
+            Message(f"img-{n}", "chat_x", "x", n, "in", "image", "[image]", "/nowhere", None, 0)
+        )
+    worker = _worker(
+        bridge, store, media_dir, stt=_FakeStt(), vision=_FakeVision(), max_caption_images=0
+    )
+    worker.run_once()
+
+    assert worker.process_pending() > 0
+    assert store.list_pending(modality="audio") == []
 
 
 # -- reprocess / backfill --------------------------------------------------------
