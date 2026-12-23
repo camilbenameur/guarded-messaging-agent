@@ -258,6 +258,8 @@ class Worker:
         `process_pending()` call (this instance once the cap is raised, or a
         fresh instance/process) without re-captioning already-processed rows.
 
+        A row whose hook raises is logged and left pending; the pass goes on.
+
         Returns the number of rows updated.
         """
         updated = 0
@@ -266,13 +268,18 @@ class Worker:
                 # Only after `reprocess()`: there is no media to derive from.
                 self.store.finish_processing(row["id"], row["content_text"])
                 continue
-            if row["modality"] == "audio" and self.stt is not None:
-                self._process_audio_row(row)
-                updated += 1
-            elif row["modality"] == "image" and self.vision is not None:
-                if self._process_image_row(row):
+            try:
+                if row["modality"] == "audio" and self.stt is not None:
+                    self._process_audio_row(row)
                     updated += 1
-            # else: no hook configured for this row's modality — stays pending.
+                elif row["modality"] == "image" and self.vision is not None:
+                    if self._process_image_row(row):
+                        updated += 1
+                # else: no hook configured for this row's modality — stays pending.
+            except Exception:
+                # One bad row must not hold back every row behind it (oldest
+                # first). It stays pending and is retried on the next pass.
+                logger.exception("worker.derivation_failed", extra={"row_id": row["id"]})
         return updated
 
     def reprocess(self, modality: Modality) -> int:

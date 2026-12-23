@@ -19,6 +19,7 @@ from shared.fake_telethon import FakeChat, FakeMessage, FakeTelegramClient, file
 from shared.store import Store
 from shared.telethon_bridge import TelethonBridge
 
+from ingest.vision import ClaudeVision
 from ingest.worker import Caption, Transcript, Worker
 
 FIXTURES_DIR = Path(__file__).resolve().parents[2] / "tests" / "fixtures"
@@ -473,3 +474,28 @@ def test_an_over_cap_voice_note_does_not_stop_ingestion(store: Store, media_dir:
     worker.reprocess("audio")  # no media on disk: nothing to recompute, and no error
     assert worker.process_pending() == 0
     assert store.get_message(row["id"])["content_text"] == "[voice note: unavailable]"
+
+
+def test_a_failing_row_does_not_block_the_rows_behind_it(
+    bridge: FakeBridge, store: Store, media_dir: Path
+) -> None:
+    class RefusingClient:
+        @property
+        def messages(self) -> RefusingClient:
+            return self
+
+        def create(self, **kwargs: object) -> None:
+            raise RuntimeError("request refused")
+
+    worker = _worker(
+        bridge, store, media_dir, stt=_FakeStt(), vision=ClaudeVision(client=RefusingClient())
+    )
+    worker.run_once()
+    audio = [e for e in bridge.events if e.modality == "audio"]
+    images = [e for e in bridge.events if e.modality == "image"]
+    assert images[0].ts < audio[-1].ts  # a voice note is queued behind a refused image
+
+    assert worker.process_pending() == len(audio)
+    pending = store.list_pending()
+    assert [row["id"] for row in pending] == [e.id for e in images]
+    assert all(row["content_text"] == "[image]" for row in pending)  # no made-up caption
