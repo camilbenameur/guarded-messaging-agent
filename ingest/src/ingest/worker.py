@@ -24,6 +24,7 @@ import io
 import logging
 import os
 import time
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -42,6 +43,12 @@ DEFAULT_CURSOR_KEY = "default"
 #: image rows pending instead of calling the vision hook. `None` = no cap.
 #: See `Worker.__init__`'s `max_caption_images` param and `_process_image_row`.
 _ENV_MAX_CAPTION_IMAGES = "MAX_CAPTION_IMAGES"
+
+
+#: After this many failures in a row, `process_pending()` stops calling that hook
+#: until the next pass: with a bad key or an outage, every pending row would
+#: otherwise send a request on every tick.
+_MAX_FAILURES_IN_A_ROW = 3
 
 
 def _default_max_caption_images() -> int | None:
@@ -129,6 +136,7 @@ class Worker:
             max_caption_images if max_caption_images is not None else _default_max_caption_images()
         )
         self._captioned_count = 0
+        self._row_failures: Counter[str] = Counter()  # row id -> failed derivations
         self.cursor_key = cursor_key
 
     # -- ingest loop ----------------------------------------------------------
@@ -258,27 +266,38 @@ class Worker:
         `process_pending()` call (this instance once the cap is raised, or a
         fresh instance/process) without re-captioning already-processed rows.
 
-        A row whose hook raises is logged and left pending; the pass goes on.
+        A row whose hook raises is logged and left pending; the pass goes on,
+        except that a modality is skipped after `_MAX_FAILURES_IN_A_ROW` failures
+        in a row. Rows that failed least are tried first, so a few refused rows
+        cannot hold back the others.
 
         Returns the number of rows updated.
         """
         updated = 0
-        for row in self.store.list_pending(modality=modality):
+        failed_in_a_row: Counter[str] = Counter()  # by modality
+        rows = self.store.list_pending(modality=modality)
+        for row in sorted(rows, key=lambda r: self._row_failures[r["id"]]):  # stable: then oldest
             if (row.get("media_meta") or {}).get("unavailable"):
                 # Only after `reprocess()`: there is no media to derive from.
                 self.store.finish_processing(row["id"], row["content_text"])
+                continue
+            if failed_in_a_row[row["modality"]] >= _MAX_FAILURES_IN_A_ROW:
                 continue
             try:
                 if row["modality"] == "audio" and self.stt is not None:
                     self._process_audio_row(row)
                     updated += 1
+                    failed_in_a_row["audio"] = 0
                 elif row["modality"] == "image" and self.vision is not None:
                     if self._process_image_row(row):
                         updated += 1
+                        failed_in_a_row["image"] = 0
                 # else: no hook configured for this row's modality — stays pending.
             except Exception:
-                # One bad row must not hold back every row behind it (oldest
-                # first). It stays pending and is retried on the next pass.
+                # One bad row must not hold back every row behind it. It stays
+                # pending and is retried on a later pass.
+                self._row_failures[row["id"]] += 1
+                failed_in_a_row[row["modality"]] += 1
                 logger.exception("worker.derivation_failed", extra={"row_id": row["id"]})
         return updated
 

@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 from shared.fake_bridge import FakeBridge
 from shared.fake_telethon import FakeChat, FakeMessage, FakeTelegramClient, file_info
-from shared.store import Store
+from shared.store import Message, Store
 from shared.telethon_bridge import TelethonBridge
 
 from ingest.vision import ClaudeVision
@@ -499,3 +499,42 @@ def test_a_failing_row_does_not_block_the_rows_behind_it(
     pending = store.list_pending()
     assert [row["id"] for row in pending] == [e.id for e in images]
     assert all(row["content_text"] == "[image]" for row in pending)  # no made-up caption
+
+
+def test_a_hook_that_keeps_failing_is_not_called_for_every_pending_row(
+    bridge: FakeBridge, store: Store, media_dir: Path
+) -> None:
+    store.upsert_chat("c", is_group=False)
+    for i in range(5):
+        path = media_dir / f"img-{i}"
+        path.write_bytes(str(i).encode())
+        store.upsert_message(
+            Message(
+                id=f"img-{i}",
+                chat_id="c",
+                sender_id="s",
+                ts=i,
+                direction="in",
+                modality="image",
+                content_text="[image]",
+                media_path=str(path),
+                processed=0,
+            )
+        )
+    calls: list[bytes] = []
+
+    class RefusesAllButTheLast:
+        def caption(self, image_bytes: bytes, context: str) -> Caption:
+            calls.append(image_bytes)
+            if image_bytes != b"4":
+                raise RuntimeError("refused")
+            return Caption(text="a caption")
+
+    worker = _worker(bridge, store, media_dir, vision=RefusesAllButTheLast())
+
+    assert worker.process_pending() == 0
+    assert calls == [b"0", b"1", b"2"]  # gave up after three in a row
+
+    calls.clear()
+    assert worker.process_pending() == 1
+    assert calls == [b"3", b"4", b"0", b"1", b"2"]  # untried rows first
