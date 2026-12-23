@@ -50,6 +50,22 @@ CAUGHT: list[tuple[str, str]] = [
     ("card_mixed_separators", "4970 1012-3456.7890"),
     ("card_zero_width", f"4970{ZWSP}1012{ZWSP}3456{ZWSP}7890"),
     ("card_fullwidth", "４９７０１０１２３４５６７８９０"),
+    ("code_before_amount", "EUR 300"),
+    ("code_before_amount_in_prose", "pay USD 5000"),
+    ("code_glued_before_amount", "send CHF250 today"),
+    ("thousands_suffix_symbol", "300k€"),
+    ("millions_suffix_symbol", "it is 2 M$ all in"),
+    ("thousands_suffix_code", "around 300k EUR"),
+    ("iban_one_group_per_line", "FR76\n3000\n6000\n0112\n3456\n7890\n189"),
+    ("iban_slashes", "FR76/3000/6000/0112/3456/7890/189"),
+    ("card_one_group_per_line", "4970\r\n1012\r\n3456\r\n7890"),
+    ("card_wide_spacing", "4970    1012    3456    7890"),
+    ("keyword_double_space", "mot de  passe: hunter2"),
+    ("keyword_across_lines", "mot de\npasse: hunter2"),
+    ("api_key_dash", "here is the api-key"),
+    ("api_key_joined", "my apikey: abc"),
+    ("code_is_colon_number", "the code is: 604417"),
+    ("code_grouped_number", "code: 604 417"),
 ]
 
 STILL_MISSED: list[tuple[str, str, str]] = [

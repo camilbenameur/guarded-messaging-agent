@@ -115,11 +115,11 @@ class SendContext:
 # a bare number) are pinned as strict xfails in tests/test_policy_bypass.py.
 
 # IBAN candidate: two letters + two check digits + 11-30 more alphanumerics,
-# separators (space, dash, dot) allowed between any two characters. Matched
+# separators (space, dash, dot, slash) allowed between any two characters. Matched
 # case-insensitively; `_looks_like_iban` then requires enough digits so that
 # ordinary words ("de12 rendez-vous demain") do not qualify.
 _IBAN_RE = re.compile(
-    r"(?<![A-Za-z0-9])[A-Za-z]{2}\d{2}(?:[ .-]?[A-Za-z0-9]){11,30}(?![A-Za-z0-9])"
+    r"(?<![A-Za-z0-9])[A-Za-z]{2}\d{2}(?:[ ./-]?[A-Za-z0-9]){11,30}(?![A-Za-z0-9])"
 )
 _IBAN_MIN_DIGITS = 8
 # Separators between digits (space, dash, dot, underscore) are dropped before
@@ -128,16 +128,22 @@ _DIGIT_SEPARATOR_RE = re.compile(r"(?<=\d)[ .\-_]{1,3}(?=\d)")
 # Card-shaped: 13-19 digits once separators are collapsed. Phone numbers
 # (~10-12 digits) and dates stay below the threshold.
 _CARD_RE = re.compile(r"(?<![\dA-Za-z])\d{13,19}(?![\dA-Za-z])")
-# Currency amounts: symbol-adjacent digits, a currency code, or a currency
-# word / slang ("300 balles") after a number.
+# Currency amounts: symbol-adjacent digits, a currency code before or after a
+# number, or a currency word / slang ("300 balles") after it; "k" / "m" may
+# follow the number ("300k€").
 _AMOUNT_RE = re.compile(
-    r"(?:[€$£]\s?\d|\d\s?[€$£]"
-    r"|\b\d+(?:[.,]\d+)?\s?(?:EUR|USD|GBP|CHF|euros?|dollars?|bucks?|pounds?|balles?)\b)",
+    r"(?:[€$£]\s?\d|\d\s?(?:[km]\s?)?[€$£]"
+    r"|\b(?:EUR|USD|GBP|CHF)\s?\d"
+    r"|\b\d+(?:[.,]\d+)?\s?(?:[km]\s?)?"
+    r"(?:EUR|USD|GBP|CHF|euros?|dollars?|bucks?|pounds?|balles?)\b)",
     re.IGNORECASE,
 )
-# A "code" followed by a short number, with an optional ":" / "is" / "=" between
-# ("code: 604417", "code 1234", "code is 998877").
-_CODE_NUMBER_RE = re.compile(r"\bcode\b\s*(?:[:=#-]|is|est)?\s*\d{4,8}\b")
+# A "code" followed by a short number, with an optional "is" and / or ":" / "="
+# between, the digits possibly grouped ("code: 604417", "code is: 998877",
+# "code 604 417").
+_CODE_NUMBER_RE = re.compile(
+    r"\bcode\b ?(?:(?:is|est) ?)?(?:[:=#-] ?)?\d(?:[ -]?\d){3,7}\b"
+)
 _CREDENTIAL_KEYWORDS: tuple[str, ...] = (
     "iban",
     "password",
@@ -160,6 +166,8 @@ _CREDENTIAL_KEYWORDS: tuple[str, ...] = (
     "rib",
     "api key",
     "api_key",
+    "api-key",
+    "apikey",
     "secret key",
     "private key",
     "seed phrase",
@@ -208,7 +216,9 @@ def contains_money_or_credentials(text: str) -> str | None:
     toward over-matching — a false positive costs one human approval, a
     false negative leaks money/credentials on auto-pilot.
     """
-    text = normalize(text)
+    # Line breaks and runs of spaces become one space, so a number or a keyword
+    # spread over lines is still one. The rules below rely on it.
+    text = " ".join(normalize(text).split())
     if _looks_like_iban(text):
         return "IBAN-shaped account number"
     if _CARD_RE.search(_DIGIT_SEPARATOR_RE.sub("", text)):
