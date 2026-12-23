@@ -599,6 +599,76 @@ class Store:
             assert lastrowid is not None  # INSERT always assigns a rowid
             return lastrowid
 
+    def open_send_intent(
+        self, chat_id: str, text: str, reason: str | None = None, ts: int | None = None
+    ) -> int:
+        """Record an auto send as `status='sending'` *before* the bridge call, so
+        a send whose outcome is never written down still has a trace. Returns the
+        queue id.
+        """
+        row_ts = int(time.time()) if ts is None else ts
+        with self._cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO send_queue (chat_id, text, reason, status, created_ts, approved_by)
+                VALUES (?, ?, ?, 'sending', ?, 'auto-policy')
+                """,
+                (chat_id, text, reason, row_ts),
+            )
+            lastrowid = cur.lastrowid
+            assert lastrowid is not None  # INSERT always assigns a rowid
+            return lastrowid
+
+    def count_unfinished_auto_sends(self, chat_id: str, since_ts: int) -> int:
+        """Auto sends still `sending`: in flight, or never recorded. The rate
+        limit counts them on top of the audit rows.
+        """
+        with self._cursor() as cur:
+            return int(
+                cur.execute(
+                    "SELECT COUNT(*) FROM send_queue WHERE status = 'sending' "
+                    "AND approved_by = 'auto-policy' AND chat_id = ? AND created_ts >= ?",
+                    (chat_id, since_ts),
+                ).fetchone()[0]
+            )
+
+    def requeue_send_intent(self, queue_id: int, reason: str) -> bool:
+        """Park an auto send that did not leave for a human: `sending` -> `pending`."""
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE send_queue SET status = 'pending', approved_by = NULL, reason = ? "
+                "WHERE id = ? AND status = 'sending'",
+                (reason, queue_id),
+            )
+            return cur.rowcount > 0
+
+    def complete_send(
+        self,
+        queue_id: int,
+        chat_id: str,
+        payload: dict[str, Any],
+        approved_by: str,
+        sent_message_id: str,
+        ts: int,
+    ) -> None:
+        """Resolve a delivered `sending` row and write its `send` audit row, in
+        one transaction.
+        """
+        with self._cursor() as cur:
+            cur.execute(
+                """
+                UPDATE send_queue
+                SET status = 'approved', approved_by = ?, sent_message_id = ?, resolved_ts = ?
+                WHERE id = ? AND status = 'sending'
+                """,
+                (approved_by, sent_message_id, ts, queue_id),
+            )
+            cur.execute(
+                "INSERT INTO audit_log (ts, action, chat_id, payload, approved_by) "
+                "VALUES (?, 'send', ?, ?, ?)",
+                (ts, chat_id, json.dumps(payload), approved_by),
+            )
+
     def get_queued_send(self, queue_id: int) -> dict[str, Any] | None:
         with self._cursor() as cur:
             row = cur.execute("SELECT * FROM send_queue WHERE id = ?", (queue_id,)).fetchone()

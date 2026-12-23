@@ -24,6 +24,11 @@ both send it; a bridge error releases the claim. `request_send` holds
 `Store.send_lock` from the rate-limit count to the audit row, so concurrent
 auto sends in one process cannot overshoot `max_auto_per_hour`.
 
+An auto send is written to `send_queue` as `sending` before the bridge is
+called, and nothing is sent if that write fails. A delivered send resolves its
+row and writes its audit row in one transaction; if that fails, the row stays
+`sending`, still counts against the rate limit and is never retried.
+
 This module is the only place in the codebase allowed to call
 `Bridge.send_text`. Every decision writes exactly one audit row, so nothing
 happens silently: ``send`` (sent), ``send_queued``, ``send_denied`` (kill
@@ -41,6 +46,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sqlite3
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -59,8 +65,6 @@ logger = logging.getLogger(__name__)
 KILL_SWITCH_ENV = "SEND_KILL_SWITCH"
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 
-QUEUE_STATUS_SENDING = "sending"  # claimed by one approver, bridge call in flight
-QUEUE_STATUS_APPROVED = "approved"
 QUEUE_STATUS_REJECTED = "rejected"
 
 
@@ -151,25 +155,27 @@ class SendGate:
                 decision.reason + " — but no bridge configured; queued for manual release",
                 now,
             )
+        # Written before the send: if the store cannot take it, this raises and
+        # nothing leaves.
+        queue_id = self._store.open_send_intent(chat_id, text, reason=decision.reason, ts=now)
         try:
             message_id = self._bridge.send_text(chat_id, text)
         except Exception as exc:  # transport failure: fail closed, park for a human
             logger.warning("gate.bridge_error", extra={"chat_id": chat_id, "error": str(exc)})
-            return self._enqueue(
-                chat_id,
-                text,
-                f"{decision.reason} — but the bridge failed ({type(exc).__name__}); queued",
-                now,
-            )
-        self._store.append_audit(
-            "send",
+            reason = f"{decision.reason} — but the bridge failed ({type(exc).__name__}); queued"
+            self._store.requeue_send_intent(queue_id, reason)
+            return self._audit_queued(chat_id, text, reason, queue_id, now)
+        reason = self._record_sent(
+            queue_id,
             chat_id,
             {"text": text, "reason": decision.reason, "message_id": message_id},
-            approved_by="auto-policy",
-            ts=now,
+            "auto-policy",
+            message_id,
+            now,
+            decision.reason,
         )
         logger.info("gate.sent_auto", extra={"chat_id": chat_id, "message_id": message_id})
-        return GateResult(status="sent", reason=decision.reason, message_id=message_id)
+        return GateResult(status="sent", reason=reason, message_id=message_id)
 
     # -- approval path (console/tests — `python -m mcp_server.approve`) --------
 
@@ -240,20 +246,14 @@ class SendGate:
                 now,
                 approved_by,
             )
-        self._store.resolve_queued_send(
+        reason = self._record_sent(
             queue_id,
-            QUEUE_STATUS_APPROVED,
-            approved_by=approved_by,
-            sent_message_id=message_id,
-            ts=now,
-            from_status=QUEUE_STATUS_SENDING,
-        )
-        self._store.append_audit(
-            "send",
             row["chat_id"],
             {"text": row["text"], "queue_id": queue_id, "message_id": message_id},
-            approved_by=approved_by,
-            ts=now,
+            approved_by,
+            message_id,
+            now,
+            f"released from queue by {approved_by}",
         )
         logger.info(
             "gate.sent_released",
@@ -261,7 +261,7 @@ class SendGate:
         )
         return GateResult(
             status="sent",
-            reason=f"released from queue by {approved_by}",
+            reason=reason,
             queue_id=queue_id,
             message_id=message_id,
         )
@@ -316,7 +316,7 @@ class SendGate:
         is_first_contact = len(self._store.list_messages(chat_id, limit=1)) == 0
         auto_sends_last_hour = self._store.count_audit(
             "send", chat_id=chat_id, approved_by="auto-policy", since_ts=now - 3600
-        )
+        ) + self._store.count_unfinished_auto_sends(chat_id, since_ts=now - 3600)
         return SendContext(
             chat_id=chat_id,
             text=text,
@@ -330,6 +330,11 @@ class SendGate:
 
     def _enqueue(self, chat_id: str, text: str, reason: str, now: int) -> GateResult:
         queue_id = self._store.enqueue_send(chat_id, text, reason=reason, ts=now)
+        return self._audit_queued(chat_id, text, reason, queue_id, now)
+
+    def _audit_queued(
+        self, chat_id: str, text: str, reason: str, queue_id: int, now: int
+    ) -> GateResult:
         self._store.append_audit(
             "send_queued",
             chat_id,
@@ -339,6 +344,27 @@ class SendGate:
         )
         logger.info("gate.queued", extra={"chat_id": chat_id, "queue_id": queue_id})
         return GateResult(status="queued", reason=reason, queue_id=queue_id)
+
+    def _record_sent(
+        self,
+        queue_id: int,
+        chat_id: str,
+        payload: dict[str, Any],
+        approved_by: str,
+        message_id: str,
+        now: int,
+        reason: str,
+    ) -> str:
+        """Record a delivered send and return the reason to report. The message
+        has left, so a store failure must not surface as a failed send: the
+        caller would send it again.
+        """
+        try:
+            self._store.complete_send(queue_id, chat_id, payload, approved_by, message_id, ts=now)
+        except sqlite3.Error:
+            logger.exception("gate.sent_unrecorded", extra={"queue_id": queue_id})
+            return f"{reason} — sent, but not recorded: queue row {queue_id} stays 'sending'"
+        return reason
 
     def _refuse(
         self,

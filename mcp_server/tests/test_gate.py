@@ -6,6 +6,8 @@ switch, rate limits, ...) lives in `test_redteam.py`.
 
 from __future__ import annotations
 
+import sqlite3
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -337,3 +339,45 @@ def test_first_contact_rule_does_not_fire_once_the_strangers_own_message_is_stor
     policy["auto_reply"]["allow_when"] = {"sender_in": ["chat-1"]}
     store.set_policy("stranger", policy)
     assert gate.request_send("stranger", "hello again").status == "queued"
+
+
+# -- a store that fails around a send ----------------------------------------------
+
+
+def _break_inserts(store: Store, table: str) -> None:
+    conn = sqlite3.connect(store.db_path)
+    conn.execute(
+        f"CREATE TRIGGER broken BEFORE INSERT ON {table} "
+        "BEGIN SELECT RAISE(ABORT, 'disk full'); END"
+    )
+    conn.commit()
+    conn.close()
+
+
+def test_a_send_that_cannot_be_recorded_still_uses_the_rate_limit(
+    gate: SendGate, store: Store, bridge: FakeBridge
+) -> None:
+    policy = auto_policy()
+    policy["rate_limit"]["max_auto_per_hour"] = 1
+    store.set_policy("chat-1", policy)
+    _break_inserts(store, "audit_log")
+
+    for _ in range(3):  # an agent retrying on errors
+        with suppress(sqlite3.Error):
+            gate.request_send("chat-1", "hello")
+
+    assert len(bridge.outbox) == 1
+    stuck = store.list_queued_sends(status="sending")
+    assert [(r["text"], r["approved_by"]) for r in stuck] == [("hello", "auto-policy")]
+
+
+def test_nothing_is_sent_when_the_intent_cannot_be_written(
+    gate: SendGate, store: Store, bridge: FakeBridge
+) -> None:
+    store.set_policy("chat-1", auto_policy())
+    _break_inserts(store, "send_queue")
+
+    with pytest.raises(sqlite3.Error):
+        gate.request_send("chat-1", "hello")
+
+    assert bridge.outbox == []
