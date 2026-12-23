@@ -10,6 +10,8 @@ COPY mcp_server/ ./mcp_server/
 # ../shared/tests, which needs these to exist relative to /app (mirrors the
 # same fix in ingest/Dockerfile).
 COPY tests/ ./tests/
+# test_eval_scripts.py and test_openai_adapter.py import from evals/.
+COPY evals/ ./evals/
 
 RUN pip install --no-cache-dir -e ./shared \
     && pip install --no-cache-dir -e "./mcp_server[dev]"
