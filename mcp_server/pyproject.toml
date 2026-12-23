@@ -8,7 +8,9 @@ version = "0.2.0"
 description = "MCP tool surface, guardrails, and policies for the messaging-agent MVP."
 requires-python = ">=3.12"
 dependencies = [
-    "shared",
+    # The sibling ./shared, never the unrelated PyPI project of the same name:
+    # the bound has no match there. Bump it with each release.
+    "shared>=0.2,<0.3",
     "mcp>=2.3,<3",
     "anthropic>=2.17.0",
     "starlette>=0.37",
