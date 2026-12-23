@@ -330,8 +330,8 @@ class Store:
         return [self._message_row(r) for r in rows]
 
     def reset_processed(self, modality: Modality) -> int:
-        """Reset every row of `modality` back to `processed = 0` — backs the
-        ingestion worker's `--reprocess` backfill: recompute derived
+        """Reset every row of `modality` back to `processed = 0` — backs
+        `ingest.worker.Worker.reprocess` (no command-line flag): recompute derived
         text for a modality after a prompt/model change. Returns the number
         of rows touched. Rows stored without a media file (never downloaded)
         have nothing to derive from and are left alone.

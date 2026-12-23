@@ -7,7 +7,7 @@ depend on it, so extend it with care.
 Implementations:
 - `FakeBridge` (`shared.fake_bridge`) — fixture replay, used by every
   test suite in this repo.
-- `TelethonBridge` — real Telegram transport (not implemented yet).
+- `TelethonBridge` (`shared.telethon_bridge`) — real Telegram transport.
 
 `send_text` is only ever called from the gated send path (`mcp_server.gate`); nothing else
 in this codebase should import it directly.
