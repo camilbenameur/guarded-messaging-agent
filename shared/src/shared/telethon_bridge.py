@@ -32,6 +32,9 @@ Design points
   `tg.<unix ts>.<chat id>.<message id>`. `poll(after)` returns events whose
   `(ts, chat, message id)` is strictly greater than the cursor's, oldest first.
   A malformed cursor raises `UnknownCursorError`.
+- **A poll stops at the second it started.** Chats are read one after the other,
+  so anything dated from then on is left for the next poll; otherwise a chat read
+  late could move the cursor past a message that landed in one already read.
 - **First run does not backfill the whole account.** With no cursor it looks back
   `backfill_days` (default 7) and at most `per_chat_limit` messages per chat.
 
@@ -377,6 +380,7 @@ class TelethonBridge:
     async def _poll(self, client: Any, cursor: Key | None) -> list[BridgeEvent]:
         since = cursor[0] if cursor else int(self._clock() - self.backfill_days * 86400)
         offset = datetime.fromtimestamp(since - 1, UTC)  # exclusive bound, keep same-second msgs
+        upper = int(self._clock())  # newer than this: next poll (see module docstring)
 
         async def list_dialogs() -> list[Any]:
             return [d async for d in client.iter_dialogs()]
@@ -408,7 +412,7 @@ class TelethonBridge:
             for msg in msgs:
                 key: Key = (_msg_ts(msg), chat_id, int(msg.id))
                 last_seen = key
-                if cursor is not None and key <= cursor:
+                if key[0] >= upper or (cursor is not None and key <= cursor):
                     continue
                 ev = message_to_event(msg, chat_id, is_group=is_group)
                 if ev is not None:

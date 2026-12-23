@@ -199,6 +199,34 @@ def test_per_chat_limit_never_skips_a_chats_tail():
     assert seen == [f"b{i}" for i in range(1, 11)] + ["q"]
 
 
+def test_message_landing_during_a_poll_in_a_chat_already_read_is_not_lost():
+    clock = [NOW]
+
+    class LateMessages(FakeTelegramClient):
+        landed = False
+
+        async def iter_messages(self, entity, **kw):
+            if entity == 2 and not self.landed:  # chat 1 has been read already
+                self.landed = True
+                self.chats[1].messages.append(FakeMessage(2, NOW + 100, "landed in 1"))
+                self.chats[2].messages.append(FakeMessage(2, NOW + 200, "landed in 2"))
+                clock[0] = NOW + 600
+            async for message in super().iter_messages(entity, **kw):
+                yield message
+
+    client = LateMessages(
+        [FakeChat(1, [FakeMessage(1, T0, "one")]), FakeChat(2, [FakeMessage(1, T0 + 1, "two")])]
+    )
+    bridge = TelethonBridge(
+        1, "h", "x", client_factory=lambda: client, clock=lambda: clock[0]
+    )
+
+    first = bridge.poll(None)
+    second = bridge.poll(first[-1].id)
+
+    assert [e.text for e in first + second] == ["one", "two", "landed in 1", "landed in 2"]
+
+
 def test_bad_cursor_raises():
     bridge, _ = make_bridge(FakeTelegramClient([]))
     with pytest.raises(UnknownCursorError):
