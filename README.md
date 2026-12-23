@@ -220,7 +220,7 @@ Counted by `pytest --collect-only`, parametrized cases counted one by one: 425 d
 
 ## Quickstart
 
-Requirements: Python 3.12 (`python3`, with `venv`), `ffmpeg`. No API key needed (vision and drafts fall back to deterministic mocks).
+Requirements: Python 3.12 (`python3`, with `venv`), `ffmpeg`, and Docker with Compose 2.24+ (for the server). No API key needed (vision and drafts fall back to deterministic mocks).
 
 ```bash
 git clone https://github.com/camilbenameur/guarded-messaging-agent && cd guarded-messaging-agent
@@ -259,7 +259,7 @@ Optional. Everything above works without it. This reads **your own account's** c
    ```
    This runs inside the `ingest` image, which has Telethon and reads `.env`. On Linux, Docker creates `./data` as root, so a login from the host cannot write there. Without Docker (running `python -m ingest` yourself), log in on the host:
    ```bash
-   pip install -e ./shared[telegram]
+   pip install -e "./shared[telegram]"
    python -m shared.telegram_login
    ```
    If the code never arrives, see [Limits](#limits) (QR login).
