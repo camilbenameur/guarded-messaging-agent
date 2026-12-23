@@ -202,3 +202,12 @@ def test_get_media_returns_path_and_meta_or_a_clear_error(mcp: MCPServer, store:
         call(mcp, "get_media", message_id="m1")
     with pytest.raises(ToolError, match="no message"):
         call(mcp, "get_media", message_id="nope")
+
+
+@pytest.mark.parametrize("modality", ["doc", "video", "image"])
+def test_get_media_says_when_a_file_was_not_downloaded(
+    mcp: MCPServer, store: Store, modality: str
+) -> None:
+    store.upsert_message(_msg(31, modality=modality))
+    with pytest.raises(ToolError, match="not downloaded"):
+        call(mcp, "get_media", message_id="m31")
