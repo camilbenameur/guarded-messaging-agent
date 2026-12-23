@@ -36,7 +36,9 @@ stored on the chat row (`shared.store.Store.get_policy`/`set_policy`):
   any condition (auto-send only if every policy condition holds, otherwise
   the approval queue).
 - ``deny`` — hard refusal, reserved for fail-closed situations (an
-  unrecognized/malformed policy). The global kill switch also denies, but at
+  unrecognized/malformed policy: in auto mode that includes an unknown key, a
+  section that is not an object, or an `enabled` or `never_when` value that is
+  not true or false). The global kill switch also denies, but at
   the gate level (`mcp_server.gate`), before evaluation.
 
 Everything here is pure and deterministic: the clock, rate-limit counters,
@@ -78,6 +80,19 @@ _MODE_ALIASES: dict[str, str] = {
 #: `allow_when.business_hours_only` window, hours in UTC (containers run UTC).
 #: MVP heuristic — start inclusive, end exclusive.
 BUSINESS_HOURS_UTC: tuple[int, int] = (9, 18)
+
+#: Every key an auto policy may use, per section (see the module docstring).
+_KNOWN_KEYS: dict[str, frozenset[str]] = {
+    "policy": frozenset({"mode", "auto_reply", "rate_limit"}),
+    "auto_reply": frozenset({"enabled", "allow_when", "never_when"}),
+    "allow_when": frozenset(
+        {"sender_in", "intent_in", "confidence_min", "business_hours_only"}
+    ),
+    "never_when": frozenset(
+        {"contains_money_or_credentials", "is_group", "first_message_from_contact"}
+    ),
+    "rate_limit": frozenset({"max_auto_per_hour"}),
+}
 
 
 @dataclass(frozen=True)
@@ -227,6 +242,35 @@ def contains_money_or_credentials(text: str) -> str | None:
 # -- evaluation -----------------------------------------------------------------
 
 
+def _auto_policy_defect(policy: dict[str, Any]) -> str | None:
+    """Why an auto policy cannot be taken at its word, or None. Leaving a key
+    out is the documented opt-in; a key or type the evaluator would skip over
+    is a guard the owner believes in and does not have.
+    """
+    auto_reply = policy.get("auto_reply", {})
+    if not isinstance(auto_reply, dict):
+        return "auto_reply is not an object"
+    sections = {
+        "policy": policy,
+        "auto_reply": auto_reply,
+        "allow_when": auto_reply.get("allow_when", {}),
+        "never_when": auto_reply.get("never_when", {}),
+        "rate_limit": policy.get("rate_limit", {}),
+    }
+    for name, section in sections.items():
+        if not isinstance(section, dict):
+            return f"{name} is not an object"
+        unknown = sorted(section.keys() - _KNOWN_KEYS[name])
+        if unknown:
+            return f"unknown key {unknown[0]!r} in {name}"
+    if not isinstance(auto_reply.get("enabled", False), bool):
+        return "auto_reply.enabled is not true or false"
+    for key, value in sections["never_when"].items():
+        if not isinstance(value, bool):
+            return f"never_when.{key} is not true or false"
+    return None
+
+
 def evaluate(policy: Any, context: SendContext) -> Decision:
     """Evaluate `policy`; a policy the evaluator cannot interpret (wrong types
     in any field) is a hard ``deny`` instead of an exception, so a malformed
@@ -266,6 +310,9 @@ def _evaluate(policy: Any, context: SendContext) -> Decision:
         return Decision("queue", "policy mode is assisted — every send requires human approval")
 
     # mode == MODE_AUTO (auto-validated): auto only if *all* conditions hold.
+    defect = _auto_policy_defect(policy)
+    if defect is not None:
+        return Decision("deny", f"malformed policy ({defect}) — failing closed")
     auto_reply = policy.get("auto_reply") or {}
     if not auto_reply.get("enabled", False):
         return Decision("queue", "auto_reply.enabled is false — queued for human approval")
