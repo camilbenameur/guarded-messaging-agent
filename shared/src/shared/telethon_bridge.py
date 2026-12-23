@@ -477,7 +477,12 @@ class TelethonBridge:
                 found: list[tuple[Key, BridgeEvent]] = []
                 # No `limit` here: skipped messages must not use it up, or a run
                 # of joins and pins would hold the cursor back for every chat.
-                async for msg in client.iter_messages(entity, offset_date=offset, reverse=True):
+                # `wait_time=0`: with no limit Telethon would otherwise sleep 1 s
+                # between requests, and one new message already takes two.
+                history = client.iter_messages(
+                    entity, offset_date=offset, reverse=True, wait_time=0
+                )
+                async for msg in history:
                     key: Key = (_msg_ts(msg), chat_id, int(msg.id))
                     if key[0] >= upper:
                         break

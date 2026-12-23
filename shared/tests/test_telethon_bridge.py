@@ -236,6 +236,21 @@ def test_a_run_of_service_messages_does_not_stall_the_poll():
     assert [e.text for e in bridge.poll(None)] == ["after the joins"]
 
 
+def test_poll_asks_for_no_pause_between_history_requests():
+    waits = []
+
+    class Recording(FakeTelegramClient):
+        async def iter_messages(self, entity, **kw):
+            waits.append(kw.get("wait_time"))
+            async for message in super().iter_messages(entity, **kw):
+                yield message
+
+    bridge, _ = make_bridge(Recording([FakeChat(42, [FakeMessage(1, T0, "one")])]))
+
+    assert [e.text for e in bridge.poll(None)] == ["one"]
+    assert waits == [0]
+
+
 def test_bad_cursor_raises():
     bridge, _ = make_bridge(FakeTelegramClient([]))
     with pytest.raises(UnknownCursorError):
