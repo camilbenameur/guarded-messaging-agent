@@ -14,12 +14,26 @@ import os
 import sys
 import time
 
-from shared.bridge_factory import BridgeConfigError, build_bridge
+from shared.bridge_factory import BridgeConfigError, bridge_kind, build_bridge
 from shared.store import DEFAULT_DB_PATH, Store
 
-from ingest.worker import Worker
+from ingest.worker import DEFAULT_CURSOR_KEY, Worker
 
 logger = logging.getLogger("ingest")
+
+
+def cursor_key_for(kind: str, store: Store) -> str:
+    """Telegram keeps its own cursor: a store first used with the fake bridge
+    holds a fake event id under the default key, which Telegram rejects. A
+    Telegram position saved under the default key before this is carried over.
+    """
+    if kind != "telegram":
+        return DEFAULT_CURSOR_KEY
+    if store.get_cursor(kind) is None:
+        previous = store.get_cursor(DEFAULT_CURSOR_KEY)
+        if previous and previous.startswith("tg."):
+            store.set_cursor(kind, previous)
+    return kind
 
 
 def run(worker: Worker, interval: float, *, sleep=time.sleep, max_loops: int | None = None) -> None:
@@ -70,6 +84,7 @@ def main() -> int:
         stt=WhisperSTT(),
         vision=vision,
         media_dir=os.environ.get("MEDIA_DIR", "/media"),
+        cursor_key=cursor_key_for(bridge_kind(os.environ), store),
     )
     run(worker, float(os.environ.get("INGEST_INTERVAL", "30")))
     return 0
