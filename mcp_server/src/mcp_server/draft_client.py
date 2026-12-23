@@ -80,9 +80,10 @@ def _defang(value: Any) -> str:
 
 
 def _render_thread(thread: list[dict[str, Any]]) -> str:
-    """Render message rows as plain lines, with `<` and `>` escaped (see
-    `_defang`). This text is ONLY ever placed inside the untrusted block built
-    by `_untrusted_block` — never into the system prompt.
+    """Render message rows as one line each, with `<` and `>` escaped (see
+    `_defang`) and line breaks inside a message written as `\\n`, so a message
+    cannot forge another speaker's line. This text is ONLY ever placed inside the
+    untrusted block built by `_untrusted_block` — never into the system prompt.
     """
     if not thread:
         return "(no messages)"
@@ -91,7 +92,7 @@ def _render_thread(thread: list[dict[str, Any]]) -> str:
         ts = message.get("ts")
         sender = message.get("sender_id")
         direction = message.get("direction")
-        text = message.get("content_text")
+        text = "\\n".join(str(message.get("content_text")).splitlines())
         lines.append(f"[{_defang(ts)}] {_defang(sender)} ({_defang(direction)}): {_defang(text)}")
     return "\n".join(lines)
 
