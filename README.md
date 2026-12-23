@@ -259,11 +259,11 @@ Optional. Everything above works without it. This reads **your own account's** c
    python -m shared.telegram_login            # offline check afterwards: --status
    ```
    If the code never arrives, see [Limits](#limits) (QR login).
-4. Start the stack: `docker compose up -d --build`. The worker (`python -m ingest`) polls every `INGEST_INTERVAL` seconds (default 30); the first poll looks back `TELEGRAM_BACKFILL_DAYS` (default 7). Queued sends are released with `python -m mcp_server.approve <id>` (with the same `.env`, or via `docker compose exec mcp python -m mcp_server.approve --list`). The console prints the chat and the full text, escaped (queued text comes from a model or from other people, so control characters and newlines are shown as `\x1b` and `\n`, never interpreted), and asks `[y/N]` before it sends; in a script or without a terminal, pass `--yes`. Use `docker compose exec` with a terminal (not `-T`) to get the question.
+4. Start the stack: `docker compose up -d --build`. The worker (`python -m ingest`) polls every `INGEST_INTERVAL` seconds (default 30); the first poll looks back `TELEGRAM_BACKFILL_DAYS` (default 7). Queued sends are listed and released from inside the `mcp` container: `docker compose exec mcp python -m mcp_server.approve --list`, then `docker compose exec mcp python -m mcp_server.approve <id>`. The console prints the chat and the full text, escaped (queued text comes from a model or from other people, so control characters and newlines are shown as `\x1b` and `\n`, never interpreted), and asks `[y/N]` before it sends; in a script or without a terminal, pass `--yes`. Use `docker compose exec` with a terminal (not `-T`) to get the question.
 
 The compose file mounts `./data/telegram` read-write into both containers (Telethon updates the session file, and the MCP server needs it to send after approval). Chat ids in the store are Telegram peer ids (users and groups by id, supergroups as `-100...`); policies and allowlists are keyed on them. Broadcast channels are skipped unless `TELEGRAM_INCLUDE_CHANNELS=1`. Use a throwaway or low-stakes account first.
 
-Set `ANTHROPIC_API_KEY` in `.env` (see `.env.example`) to switch from mocks to real captions (`CAPTION_MODEL`) and real drafts (`DRAFT_MODEL`). Approve or reject queued sends from the console: `python -m mcp_server.approve --list`.
+Set `ANTHROPIC_API_KEY` in `.env` (see `.env.example`) to switch from mocks to real captions (`CAPTION_MODEL`) and real drafts (`DRAFT_MODEL`). Approve or reject queued sends from the console: `docker compose exec mcp python -m mcp_server.approve --list`, then `<id>` or `--reject <id>`. To run the console without Docker, export `STORE_DB_PATH` and `BRIDGE` (plus the `TELEGRAM_*` or `BRIDGE_SCENARIO` settings it needs) in your shell first: it does not read `.env`.
 
 ### Configure a policy
 
@@ -285,11 +285,11 @@ Store("/store/messages.db").set_policy("123456789", {          # the chat id in 
 PY
 ```
 
-Outside Docker, open the same file from the host: `Store("./data/store/messages.db")` (or whatever `STORE_DB_PATH` points to). Keep sensitive chats on manual approval: the content rules are a denylist (see Limits).
+Outside Docker, use `Store` with whatever `STORE_DB_PATH` points to. The compose database (`./data/store/messages.db`) is created by the container user (root) with mode 0600, so another host user cannot open it: go through `docker compose exec` as above. Keep sensitive chats on manual approval: the content rules are a denylist (see Limits).
 
 ### Stop all sends
 
-`SEND_KILL_SWITCH=1` refuses every send, auto and human-approved alike. It is read from the environment of each process, so setting it in `.env` has no effect on a running container: put it in `.env`, then `docker compose up -d --force-recreate mcp`, and run the approval console with it too (`SEND_KILL_SWITCH=1 python -m mcp_server.approve ...`). Queued sends stay pending and can be released after you clear it.
+`SEND_KILL_SWITCH=1` refuses every send, auto and human-approved alike. It is read from the environment of each process, so setting it in `.env` has no effect on a running container: put it in `.env`, then `docker compose up -d --force-recreate mcp`; `docker compose exec mcp python -m mcp_server.approve ...` then runs with it too (without Docker, set it on the console: `SEND_KILL_SWITCH=1 python -m mcp_server.approve ...`). Queued sends stay pending and can be released after you clear it.
 
 ## Repo layout
 
