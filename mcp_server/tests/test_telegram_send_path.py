@@ -108,3 +108,69 @@ def test_auto_send_bridge_failure_falls_back_to_queue(store, client):
     store.set_policy("42", auto_policy())
     res = make_gate(store, bridge).request_send("42", "ok")
     assert res.status == "queued" and client.sent == []
+
+
+# -- errors after delivery ---------------------------------------------------------
+
+
+class _DeliversThenFails(FakeTelegramClient):
+    """The message reaches the chat, then something breaks."""
+
+    reply_error: Exception | None = None
+    disconnect_error: Exception | None = None
+
+    async def send_message(self, entity, text, link_preview=True):
+        message = await super().send_message(entity, text, link_preview)
+        if self.reply_error is not None:
+            raise self.reply_error
+        return message
+
+    async def disconnect(self):
+        await super().disconnect()
+        if self.disconnect_error is not None:
+            raise self.disconnect_error
+
+
+def _failing_gate(store, **errors) -> tuple[SendGate, _DeliversThenFails]:
+    client = _DeliversThenFails([FakeChat(42, [FakeMessage(1, BASE_TS, "hi", sender_id=42)])])
+    for name, error in errors.items():
+        setattr(client, name, error)
+    bridge = TelethonBridge(1, "h", "x", client_factory=lambda: client, sleep=_NoSleep())
+    return make_gate(store, bridge), client
+
+
+def test_a_failed_disconnect_after_delivery_is_still_a_send(store):
+    gate, client = _failing_gate(store, disconnect_error=OSError("disk full"))
+    queued = gate.request_send("42", "hello")
+    assert gate.approve(queued.queue_id).status == "sent"
+    assert gate.approve(queued.queue_id).status == "denied"
+    assert client.sent == [(42, "hello")]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [ConnectionError("lost"), ValueError("Request was unsuccessful 5 time(s)")],
+)
+def test_a_lost_reply_is_never_sent_again_by_a_release(store, error):
+    gate, client = _failing_gate(store, reply_error=error)
+    queued = gate.request_send("42", "hello")
+
+    assert gate.approve(queued.queue_id).status == "unknown"
+    assert gate.approve(queued.queue_id).status == "denied"
+
+    assert client.sent == [(42, "hello")]
+    assert store.get_queued_send(queued.queue_id)["status"] == "sending"
+    assert [r["action"] for r in store.list_audit()][:2] == ["approve_denied", "send_unknown"]
+
+
+def test_a_lost_reply_on_an_auto_send_is_not_queued_and_uses_the_budget(store):
+    policy = auto_policy()
+    policy["rate_limit"]["max_auto_per_hour"] = 1
+    store.set_policy("42", policy)
+    gate, client = _failing_gate(store, reply_error=ConnectionError("lost"))
+
+    first = gate.request_send("42", "ok")
+    assert first.status == "unknown"
+    assert gate.list_pending() == []
+    assert gate.request_send("42", "ok").status == "queued"  # rate limit
+    assert client.sent == [(42, "ok")]

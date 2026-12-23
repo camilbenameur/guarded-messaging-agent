@@ -49,6 +49,13 @@ class PermanentMediaError(RuntimeError):
         self.reason = reason
 
 
+class SendOutcomeUnknown(RuntimeError):
+    """`send_text` failed in a way that does not say whether the message was
+    delivered: it must not be sent again without a human looking at the chat.
+    Any other error from `send_text` means it did not leave.
+    """
+
+
 class Bridge(Protocol):
     """The interface the ingestion worker (and gated send path) code against.
 

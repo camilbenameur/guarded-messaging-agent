@@ -20,7 +20,10 @@ Outcomes of `SendGate.request_send`:
 
 Concurrency: `approve` claims a queue row with a compare-and-set
 (`pending` -> `sending`) before calling the bridge, so two approvers can never
-both send it; a bridge error releases the claim. `request_send` holds
+both send it; a bridge error releases the claim, except
+`SendOutcomeUnknown` (the message may have been delivered): then the row stays
+`sending`, is audited `send_unknown` and is reported as ``unknown``, so that a
+human checks the chat before anything is sent again. `request_send` holds
 `Store.send_lock` from the rate-limit count to the audit row, so concurrent
 auto sends in one process cannot overshoot `max_auto_per_hour`.
 
@@ -35,7 +38,7 @@ happens silently: ``send`` (sent), ``send_queued``, ``send_denied`` (kill
 switch, malformed policy), ``send_rejected``, and for a release or rejection
 that did not happen ``approve_denied`` / ``reject_denied`` (unknown id, already
 resolved or claimed, no bridge) and ``send_failed`` (the bridge raised; the row
-goes back to pending). The row's `chat_id` is None when the queue id is unknown.
+goes back to pending) or ``send_unknown``. The row's `chat_id` is None when the queue id is unknown.
 
 Determinism for tests: the clock is injected (`clock=`), rate limiting counts
 auto-sends off the audit log's timestamps (written with that same clock), and
@@ -52,7 +55,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from shared.bridge import Bridge
+from shared.bridge import Bridge, SendOutcomeUnknown
 from shared.store import Store
 
 from mcp_server.policy import Decision, SendContext, evaluate
@@ -84,7 +87,7 @@ class GateResult:
     same text written to the audit log / queue row.
     """
 
-    status: Literal["sent", "queued", "denied", "rejected"]
+    status: Literal["sent", "queued", "denied", "rejected", "unknown"]
     reason: str
     queue_id: int | None = None
     message_id: str | None = None
@@ -160,6 +163,8 @@ class SendGate:
         queue_id = self._store.open_send_intent(chat_id, text, reason=decision.reason, ts=now)
         try:
             message_id = self._bridge.send_text(chat_id, text)
+        except SendOutcomeUnknown as exc:
+            return self._unknown(chat_id, queue_id, exc, now)
         except Exception as exc:  # transport failure: fail closed, park for a human
             logger.warning("gate.bridge_error", extra={"chat_id": chat_id, "error": str(exc)})
             reason = f"{decision.reason} — but the bridge failed ({type(exc).__name__}); queued"
@@ -235,6 +240,8 @@ class SendGate:
             )
         try:
             message_id = self._bridge.send_text(row["chat_id"], row["text"])
+        except SendOutcomeUnknown as exc:
+            return self._unknown(row["chat_id"], queue_id, exc, now, attempted_by=approved_by)
         except Exception as exc:  # the row goes back to pending; retry later
             self._store.release_queued_send(queue_id)
             logger.warning("gate.bridge_error", extra={"queue_id": queue_id, "error": str(exc)})
@@ -365,6 +372,34 @@ class SendGate:
             logger.exception("gate.sent_unrecorded", extra={"queue_id": queue_id})
             return f"{reason} — sent, but not recorded: queue row {queue_id} stays 'sending'"
         return reason
+
+    def _unknown(
+        self,
+        chat_id: str,
+        queue_id: int,
+        exc: Exception,
+        now: int,
+        attempted_by: str = "auto-policy",
+    ) -> GateResult:
+        """The bridge cannot say whether the message left: leave the row
+        `sending` (never retried, and counted by the rate limit for an auto send).
+        """
+        reason = (
+            f"delivery unknown ({type(exc).__name__}: {exc}); check the chat before "
+            f"sending again, queue row {queue_id} stays 'sending'"
+        )
+        try:
+            self._store.append_audit(
+                "send_unknown",
+                chat_id,
+                {"queue_id": queue_id, "reason": reason, "attempted_by": attempted_by},
+                approved_by=None,
+                ts=now,
+            )
+        except sqlite3.Error:
+            logger.exception("gate.unknown_unrecorded", extra={"queue_id": queue_id})
+        logger.warning("gate.send_unknown", extra={"queue_id": queue_id, "reason": reason})
+        return GateResult(status="unknown", reason=reason, queue_id=queue_id)
 
     def _refuse(
         self,

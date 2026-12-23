@@ -187,6 +187,8 @@ def create_mcp_server(
                 f"queued for human approval: queue_id={result.queue_id} "
                 f"(reason: {result.reason})"
             )
+        if result.status == "unknown":
+            raise ToolError(f"do not send again: {result.reason}")
         # ToolError, not a bare exception: the SDK hides the text of any other
         # exception from the client, and the model must see why a send was denied.
         raise ToolError(f"send denied: {result.reason}")

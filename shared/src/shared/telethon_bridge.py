@@ -52,6 +52,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import sqlite3
 import threading
 import time
 from collections.abc import Awaitable, Callable
@@ -60,7 +61,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from shared.bridge import BridgeEvent, PermanentMediaError
+from shared.bridge import BridgeEvent, PermanentMediaError, SendOutcomeUnknown
 from shared.fake_bridge import UnknownCursorError
 
 try:  # POSIX inter-process lock; absent on Windows (then no lock is taken).
@@ -103,6 +104,10 @@ class BridgeMediaError(BridgeError, PermanentMediaError):
     """This message's media will never be downloadable."""
 
 
+class BridgeSendUnknown(BridgeError, SendOutcomeUnknown):
+    """The send request went out, or may have, and no usable answer came back."""
+
+
 def make_event_id(ts: int, chat_id: str, message_id: int) -> str:
     return f"tg.{ts}.{chat_id}.{message_id}"
 
@@ -118,6 +123,29 @@ def _flood_error_type() -> type[BaseException]:
     from telethon.errors import FloodWaitError
 
     return FloodWaitError
+
+
+def _may_have_sent(exc: BaseException) -> bool:
+    """Whether an error from `send_message` leaves delivery open: connection
+    lost, Telegram server error, or the session write that follows the reply.
+    """
+    from telethon import errors
+
+    lost = (
+        OSError,  # includes ConnectionError and TimeoutError
+        EOFError,
+        sqlite3.Error,
+        errors.ServerError,
+        errors.TimedOutError,
+        errors.RpcCallFailError,
+        errors.RpcMcgetFailError,
+        errors.InterdcCallErrorError,
+        errors.InterdcCallRichErrorError,
+    )
+    if isinstance(exc, lost):
+        return True
+    # What Telethon raises once its own retries of server errors are used up.
+    return isinstance(exc, ValueError) and str(exc).startswith("Request was unsuccessful")
 
 
 def _file_obj(msg: Any) -> Any:
@@ -330,7 +358,12 @@ class TelethonBridge:
                 return await work(self._client)
             finally:
                 if not self.keep_connected:
-                    await self._disconnect()
+                    # Never let this replace the result, or the error, of `work`:
+                    # after a send, "disconnect failed" would read as "not sent".
+                    try:
+                        await self._disconnect()
+                    except Exception:
+                        logger.warning("telegram.disconnect_failed", exc_info=True)
         finally:
             if lock is not None:
                 lock.close()  # releases the flock
@@ -454,7 +487,12 @@ class TelethonBridge:
     async def _send(self, client: Any, chat_id: int, text: str) -> str:
         async def send() -> Any:
             entity = await client.get_input_entity(chat_id)
-            return await client.send_message(entity, text, link_preview=False)
+            try:
+                return await client.send_message(entity, text, link_preview=False)
+            except Exception as exc:
+                if _may_have_sent(exc):
+                    raise BridgeSendUnknown(f"{type(exc).__name__}: {exc}") from exc
+                raise
 
         sent = await self._retry(send)  # a flood-wait means "not sent", so retrying is safe
         return make_event_id(_msg_ts(sent), str(chat_id), int(sent.id))
