@@ -396,7 +396,7 @@ class TelethonBridge:
 
         dialogs = await self._retry(list_dialogs)
         collected: list[tuple[Key, BridgeEvent]] = []
-        horizon: Key | None = None  # lowest "last key" among chats that hit the per-chat limit
+        horizon: Key | None = None  # lowest "last key" among chats that may hold more
         for dialog in dialogs:
             if dialog.id == SERVICE_CHAT_ID and not self.include_service_chat:
                 continue  # login codes arrive here; never ingest them by default
@@ -408,25 +408,34 @@ class TelethonBridge:
             chat_id = str(dialog.id)
             is_group = bool(getattr(dialog, "is_group", False))
 
-            async def fetch(entity=dialog.entity) -> list[Any]:
-                return [
-                    m
-                    async for m in client.iter_messages(
-                        entity, offset_date=offset, reverse=True, limit=self.per_chat_limit
-                    )
-                ]
+            async def fetch(
+                entity=dialog.entity, chat_id=chat_id, is_group=is_group
+            ) -> tuple[list[tuple[Key, BridgeEvent]], Key | None]:
+                """The chat's new events, and the last key read if more may follow.
 
-            msgs = await self._retry(fetch)
-            last_seen: Key | None = None
-            for msg in msgs:
-                key: Key = (_msg_ts(msg), chat_id, int(msg.id))
-                last_seen = key
-                if cursor is not None and key <= cursor:
-                    continue
-                ev = message_to_event(msg, chat_id, is_group=is_group)
-                if ev is not None:
-                    collected.append((key, ev))
-            if len(msgs) >= self.per_chat_limit and last_seen is not None:
+                A page stops at `per_chat_limit` messages, but not before it holds
+                an event: service and unsupported messages give none, so a page
+                made only of them would never move the cursor.
+                """
+                events: list[tuple[Key, BridgeEvent]] = []
+                read = 0
+                messages = client.iter_messages(
+                    entity, offset_date=offset, reverse=True, limit=None, wait_time=0
+                )
+                async for msg in messages:
+                    read += 1
+                    key: Key = (_msg_ts(msg), chat_id, int(msg.id))
+                    if cursor is None or key > cursor:
+                        ev = message_to_event(msg, chat_id, is_group=is_group)
+                        if ev is not None:
+                            events.append((key, ev))
+                    if events and read >= self.per_chat_limit:
+                        return events, key
+                return events, None  # read to the end: nothing to hold the others back for
+
+            events, last_seen = await self._retry(fetch)
+            collected += events
+            if last_seen is not None:
                 horizon = last_seen if horizon is None else min(horizon, last_seen)
 
         collected = sorted((kv for kv in collected if kv[0][0] <= newest), key=lambda kv: kv[0])

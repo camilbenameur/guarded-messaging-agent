@@ -411,3 +411,32 @@ def test_messages_arriving_during_a_poll_are_not_skipped():
     assert [e.text for e in first] == ["a", "b"]
     now[0] = NOW + 60
     assert [e.text for e in bridge.poll(first[-1].id)] == ["late A", "late B"]
+
+
+def _drain(bridge: TelethonBridge, polls: int = 10) -> list[str]:
+    seen: list[str] = []
+    cursor = None
+    for _ in range(polls):
+        batch = bridge.poll(cursor)
+        if batch:
+            seen += [e.text for e in batch]
+            cursor = batch[-1].id
+    return seen
+
+
+def _service_messages(count: int) -> list[FakeMessage]:
+    return [FakeMessage(i, T0 + i, action=object()) for i in range(1, count + 1)]
+
+
+def test_a_full_page_of_service_messages_does_not_freeze_the_cursor():
+    noisy = FakeChat(1, [*_service_messages(9), FakeMessage(10, T0 + 10, "after the joins")])
+    quiet = FakeChat(2, [FakeMessage(1, T0 + 100, "q")])
+    bridge, _ = make_bridge(FakeTelegramClient([noisy, quiet]), per_chat_limit=4)
+    assert _drain(bridge) == ["after the joins", "q"]
+
+
+def test_a_chat_holding_only_service_messages_does_not_hold_back_the_others():
+    noisy = FakeChat(1, _service_messages(9))
+    quiet = FakeChat(2, [FakeMessage(1, T0 + 100, "q")])
+    bridge, _ = make_bridge(FakeTelegramClient([noisy, quiet]), per_chat_limit=4)
+    assert _drain(bridge) == ["q"]
