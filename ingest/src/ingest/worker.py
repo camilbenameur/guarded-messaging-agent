@@ -24,6 +24,7 @@ import io
 import logging
 import os
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -61,6 +62,13 @@ _PLACEHOLDER_TEXT: dict[str, str] = {
 }
 _DERIVED_MODALITIES = frozenset(_PLACEHOLDER_TEXT)  # {"audio", "image"}
 _ATTACHMENT_MODALITIES = frozenset({"doc", "video"})
+
+#: Bounds on one `process_pending()` pass, so that it never keeps the poll loop away.
+MAX_ROWS_PER_PASS = 50  # per modality
+MAX_FAILURES_IN_A_ROW = 3  # the hook itself is down (refused key, no credit)
+#: A row that failed this many times is set aside, then tried again much later.
+MAX_ROW_ATTEMPTS = 3
+RETRY_SET_ASIDE_AFTER = 3600.0
 
 
 @dataclass(frozen=True)
@@ -128,6 +136,7 @@ class Worker:
             max_caption_images if max_caption_images is not None else _default_max_caption_images()
         )
         self._captioned_count = 0
+        self._failures: dict[str, tuple[int, float]] = {}  # row id -> attempts, last one
         self.cursor_key = cursor_key
 
     # -- ingest loop ----------------------------------------------------------
@@ -253,17 +262,45 @@ class Worker:
         `process_pending()` call (this instance once the cap is raised, or a
         fresh instance/process) without re-captioning already-processed rows.
 
+        Each modality is read on its own and takes at most `MAX_ROWS_PER_PASS`
+        rows, so neither can hide the other. An error is logged and costs only
+        its row: after `MAX_ROW_ATTEMPTS` the row is set aside for
+        `RETRY_SET_ASIDE_AFTER` seconds, and `MAX_FAILURES_IN_A_ROW` end the
+        modality's pass.
+
         Returns the number of rows updated.
         """
         updated = 0
-        for row in self.store.list_pending(modality=modality):
-            if row["modality"] == "audio" and self.stt is not None:
-                self._process_audio_row(row)
-                updated += 1
-            elif row["modality"] == "image" and self.vision is not None:
-                if self._process_image_row(row):
-                    updated += 1
-            # else: no hook configured for this row's modality — stays pending.
+        if self.stt is not None and modality in (None, "audio"):
+            updated += self._process_rows("audio", self._process_audio_row)
+        if self.vision is not None and modality in (None, "image"):
+            updated += self._process_rows("image", self._process_image_row)
+        return updated  # rows of a modality with no hook stay pending
+
+    def _process_rows(
+        self, modality: Modality, process: Callable[[dict[str, Any]], bool]
+    ) -> int:
+        now = time.monotonic()
+        aside = {
+            row_id
+            for row_id, (attempts, last) in self._failures.items()
+            if attempts >= MAX_ROW_ATTEMPTS and now - last < RETRY_SET_ASIDE_AFTER
+        }
+        rows = self.store.list_pending(modality=modality, limit=MAX_ROWS_PER_PASS + len(aside))
+        updated = failures_in_a_row = 0
+        for row in [r for r in rows if r["id"] not in aside][:MAX_ROWS_PER_PASS]:
+            try:
+                updated += process(row)
+            except Exception:
+                logger.exception("worker.derive_failed id=%s", row["id"])
+                attempts = self._failures.get(row["id"], (0, 0.0))[0]
+                self._failures[row["id"]] = (attempts + 1, now)
+                failures_in_a_row += 1
+                if failures_in_a_row >= MAX_FAILURES_IN_A_ROW:
+                    break
+            else:
+                self._failures.pop(row["id"], None)
+                failures_in_a_row = 0
         return updated
 
     def reprocess(self, modality: Modality) -> int:
@@ -273,7 +310,7 @@ class Worker:
         """
         return self.store.reset_processed(modality)
 
-    def _process_audio_row(self, row: dict[str, Any]) -> None:
+    def _process_audio_row(self, row: dict[str, Any]) -> bool:
         assert self.stt is not None
         audio_bytes = self._read_media(row)
         original_meta = row.get("media_meta") or {}
@@ -289,6 +326,7 @@ class Worker:
         if result.duration is not None:
             media_meta["duration"] = result.duration
         self.store.finish_processing(row["id"], result.text, media_meta or None)
+        return True
 
     def _process_image_row(self, row: dict[str, Any]) -> bool:
         """Caption one pending image row, unless `max_caption_images` has
