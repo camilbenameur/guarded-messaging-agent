@@ -544,4 +544,6 @@ class TelethonBridge:
 
         # A flood-wait means "not sent", so retrying is safe.
         sent = await self._retry(send, max_total_wait=self.send_max_wait)
+        if sent is None:  # Telethon found no message in the reply to its request
+            raise BridgeSendUnknown("Telegram accepted the request but returned no message")
         return make_event_id(_msg_ts(sent), str(chat_id), int(sent.id))

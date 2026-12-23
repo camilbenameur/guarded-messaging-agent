@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from shared.bridge import BridgeEvent
+from shared.bridge import BridgeEvent, SendOutcomeUnknown
 from shared.fake_bridge import UnknownCursorError
 from shared.fake_telethon import FakeChat, FakeMessage, FakeTelegramClient, file_info
 from shared.telethon_bridge import (
@@ -249,6 +249,19 @@ def test_poll_asks_for_no_pause_between_history_requests():
 
     assert [e.text for e in bridge.poll(None)] == ["one"]
     assert waits == [0]
+
+
+def test_a_reply_without_the_message_is_an_unknown_outcome():
+    class NoMessage(FakeTelegramClient):
+        async def send_message(self, entity, text, link_preview=True):
+            await super().send_message(entity, text, link_preview)
+
+    client = NoMessage([FakeChat(42, [])])
+    bridge, _ = make_bridge(client)
+
+    with pytest.raises(SendOutcomeUnknown):
+        bridge.send_text("42", "hello")
+    assert client.sent == [(42, "hello")]
 
 
 def test_bad_cursor_raises():
