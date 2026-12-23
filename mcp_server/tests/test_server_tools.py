@@ -202,6 +202,9 @@ def test_list_messages_honours_before_and_limit(mcp: MCPServer) -> None:
     older = rows(mcp, "list_messages", chat_id="chat-1", before=newest[-1]["ts"], limit=3)
     assert [m["id"] for m in older] == ["m4", "m3", "m2"]
 
+    by_id = rows(mcp, "list_messages", chat_id="chat-1", before_id="m5", limit=3)
+    assert by_id == older
+
 
 def test_search_messages_can_be_scoped_to_one_chat(mcp: MCPServer) -> None:
     everywhere = {m["id"] for m in rows(mcp, "search_messages", query="number 3")}

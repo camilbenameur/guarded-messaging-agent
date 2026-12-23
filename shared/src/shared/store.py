@@ -349,16 +349,25 @@ class Store:
         return self._message_row(row) if row is not None else None
 
     def list_messages(
-        self, chat_id: str, before: int | None = None, limit: int = 50
+        self,
+        chat_id: str,
+        before: int | None = None,
+        limit: int = 50,
+        before_id: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Most recent messages in a chat, newest first, optionally paginated
-        with `before` (exclusive upper bound on `ts`).
+        """Most recent messages in a chat, newest first. To page back, pass
+        `before_id`, the id of the oldest message already seen; `before` alone
+        (exclusive upper bound on `ts`) skips the rest of that second. An
+        unknown `before_id` returns nothing.
         """
         sql = "SELECT * FROM messages WHERE chat_id = ?"
         params: list[Any] = [chat_id]
         if before is not None:
             sql += " AND ts < ?"
             params.append(before)
+        if before_id is not None:
+            sql += " AND (ts, rowid) < (SELECT ts, rowid FROM messages WHERE id = ?)"
+            params.append(before_id)
         # Telegram dates are whole seconds: rowid (ingestion order) settles ties.
         sql += " ORDER BY ts DESC, rowid DESC LIMIT ?"
         params.append(limit)
