@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import threading
 from pathlib import Path
 
 import pytest
@@ -348,6 +350,43 @@ def test_connects_per_operation_and_disconnects():
     assert not client.connected and client.connects == 1
     bridge.poll(None)
     assert client.connects == 2 and not client.connected
+
+
+def test_the_session_lock_keeps_a_second_bridge_out(tmp_path):
+    pytest.importorskip("fcntl")  # no lock on Windows
+    session = tmp_path / "gma.session"
+    session.touch()
+    holding, release, second_in = threading.Event(), threading.Event(), threading.Event()
+
+    class Holder(FakeTelegramClient):
+        async def is_user_authorized(self) -> bool:
+            holding.set()
+            await asyncio.to_thread(release.wait, 30)
+            return True
+
+    class Second(FakeTelegramClient):
+        async def connect(self) -> None:
+            second_in.set()
+            await super().connect()
+
+    def poll_in_background(client: FakeTelegramClient) -> threading.Thread:
+        # No client_factory: that is what turns the lock on, as in production.
+        bridge = TelethonBridge(1, "hash", session)
+        bridge._make_client = lambda: client
+        thread = threading.Thread(target=bridge.poll, args=(None,), daemon=True)
+        thread.start()
+        return thread
+
+    first = poll_in_background(Holder([]))
+    try:
+        assert holding.wait(30)
+        second = poll_in_background(Second([]))
+        assert not second_in.wait(0.3), "second bridge connected while the first held the session"
+    finally:
+        release.set()
+    assert second_in.wait(30)  # released: the wait was the lock, not a hang
+    first.join(30)
+    second.join(30)
 
 
 def test_unauthorized_session_fails_with_login_hint():
