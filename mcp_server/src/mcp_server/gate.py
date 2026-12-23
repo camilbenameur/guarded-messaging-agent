@@ -239,11 +239,15 @@ class SendGate:
             message_id = self._bridge.send_text(row["chat_id"], row["text"])
         except Exception as exc:  # the row goes back to pending; retry later
             reason = f"bridge failed ({type(exc).__name__}: {exc}); row stays pending"
-            warning = None
+            queued_reason = None  # keep the stored one
             if _may_have_been_delivered(exc):
                 reason = f"{MAYBE_DELIVERED}. {reason}"
-                warning = f"{MAYBE_DELIVERED} (release failed: {type(exc).__name__})"
-            self._store.release_queued_send(queue_id, reason=warning)
+                held_for = row["reason"] or ""
+                if MAYBE_DELIVERED not in held_for:  # keep why it was held
+                    queued_reason = (
+                        f"{MAYBE_DELIVERED} (release failed: {type(exc).__name__}). {held_for}"
+                    )
+            self._store.release_queued_send(queue_id, reason=queued_reason)
             logger.warning("gate.bridge_error", extra={"queue_id": queue_id, "error": str(exc)})
             return self._refuse("send_failed", queue_id, row, reason, now, approved_by)
         self._store.resolve_queued_send(

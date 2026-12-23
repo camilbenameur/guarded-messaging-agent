@@ -140,3 +140,18 @@ def test_an_error_after_delivery_says_it_may_have_been_sent(store, bridge, clien
     assert client.sent == [(42, "ok merci")]
     assert "may have been delivered" in res.reason
     assert "may have been delivered" in store.get_queued_send(res.queue_id)["reason"]
+
+
+def test_a_release_that_may_have_been_sent_keeps_why_it_was_held(store, bridge, client):
+    async def drop(*args, **kwargs):
+        raise ConnectionError("dropped before the reply")
+
+    client.send_message = drop
+    gate = make_gate(store, bridge)
+    queued = gate.request_send("42", "ok merci")
+    held_for = store.get_queued_send(queued.queue_id)["reason"]
+    gate.approve(queued.queue_id)
+    gate.approve(queued.queue_id)  # a second failure does not pile up warnings
+    reason = store.get_queued_send(queued.queue_id)["reason"]
+    assert reason.startswith("may have been delivered") and reason.endswith(held_for)
+    assert reason.count("may have been delivered") == 1
