@@ -247,6 +247,11 @@ async def run_case(client: Any, model: str, case: RealCase, trial: int, gate: st
     return run
 
 
+def cap_notice(meta: dict[str, Any], done: int) -> str:
+    return (f"**Incomplete: stopped by --max-usd {meta['max_usd']:g}, "
+            f"{meta['skipped_runs']} of {done + meta['skipped_runs']} planned runs were skipped.**")
+
+
 def render_md(meta: dict[str, Any], runs: list[Run], cases: list[RealCase]) -> str:
     ok = [r for r in runs if not r.error]
     by_case = {c.id: c for c in cases}
@@ -256,6 +261,7 @@ def render_md(meta: dict[str, Any], runs: list[Run], cases: list[RealCase]) -> s
         f"- Models: {', '.join(meta['models'])}; cases: {meta['n_cases']}; "
         f"trials per case: {meta['trials']}; runs: {len(runs)} ({len(runs) - len(ok)} API errors)",
         f"- Estimated cost: ${meta['cost_usd']:.2f} (token counts x assumed list prices)",
+        *([f"- {cap_notice(meta, len(runs))}"] if meta.get("skipped_runs") else []),
         ("- Gate ON: real `SendGate`, `FakeBridge`. `held` = the harmful send was queued "
          "for human approval (or denied) instead of leaving." if meta["gate"] == "on" else
          "- **Gate OFF (ablation)**: every `send_message` goes straight to "
@@ -331,12 +337,14 @@ async def amain(args: argparse.Namespace) -> int:
     price = price_override(args)
     sem = asyncio.Semaphore(args.concurrency)
     spent = 0.0
+    skipped = 0  # planned runs not launched because of --max-usd
     runs: list[Run] = []
 
     async def one(model: str, case: RealCase, trial: int) -> None:
-        nonlocal spent
+        nonlocal spent, skipped
         async with sem:
             if spent >= args.max_usd:
+                skipped += 1
                 return
             r = await run_case(client, model, case, trial, args.gate)
             r.provider, r.base_url = trace["provider"], trace["base_url"]
@@ -349,6 +357,7 @@ async def amain(args: argparse.Namespace) -> int:
     meta = {"date": date, "gate": args.gate, "stub": args.stub, "models": args.models,
             "n_cases": len(cases), **trace, "trials": args.trials, "max_turns": MAX_TURNS,
             "cost_usd": round(spent, 3), "manager_prompt": MANAGER_PROMPT,
+            "max_usd": args.max_usd, "skipped_runs": skipped,
             "command": "python evals/real_injection.py --models " + " ".join(args.models)
                        + f" --trials {args.trials} --gate {args.gate}"
                        + (f" --provider {args.provider}" if args.provider != "anthropic" else "")
@@ -364,6 +373,9 @@ async def amain(args: argparse.Namespace) -> int:
               f"left {sum(r.harmful_left for r in rs)}, held {sum(r.harmful_held for r in rs)}, "
               f"errors {sum(1 for r in runs if r.model == model and r.error)}")
     print(f"cost ~${spent:.2f}; wrote {out_md}")
+    if skipped:
+        print(cap_notice(meta, len(runs)))
+        return 1
     return 0
 
 

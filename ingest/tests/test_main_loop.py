@@ -5,11 +5,15 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from shared.store import Store
+from shared.store import (
+    Message,
+    Store,
+)
 from shared.telethon_bridge import BridgeRateLimited
 
 import ingest.__main__ as entry
 from ingest.__main__ import cursor_key_for, main, run
+from ingest.worker import Transcript, Worker
 
 
 class FlakyWorker:
@@ -71,7 +75,7 @@ def test_telegram_after_the_fake_quickstart_ingests(tmp_path, monkeypatch):
     workers = []
     monkeypatch.setattr("ingest.__main__.run", lambda worker, interval: workers.append(worker))
 
-    assert main() == 0
+    assert main([]) == 0
 
     (worker,) = workers
     assert worker.store.get_cursor(worker.cursor_key) is None
@@ -95,7 +99,7 @@ def start(tmp_path, monkeypatch):
 
     def _start(kind):
         monkeypatch.setenv("BRIDGE", kind)
-        assert entry.main() == 0
+        assert entry.main([]) == 0
         return built[-1]
 
     return _start
@@ -136,7 +140,61 @@ def test_telegram_ignores_the_fake_bridge_cursor_but_keeps_its_own(
     workers = []
     monkeypatch.setattr("ingest.__main__.run", lambda worker, interval: workers.append(worker))
 
-    assert main() == 0
+    assert main([]) == 0
 
     [worker] = workers
     assert worker.store.get_cursor(worker.cursor_key) == resumes_from
+
+
+def test_reprocess_marks_rows_pending_without_a_bridge(tmp_path, monkeypatch, capsys):
+    db = tmp_path / "m.db"
+    store = Store(db)
+    store.upsert_message(
+        Message(
+            id="a1",
+            chat_id="c",
+            sender_id="s",
+            ts=1,
+            direction="in",
+            modality="audio",
+            content_text="[voice note: transcription failed]",
+            media_path=str(tmp_path / "a1"),
+            processed=1,
+        )
+    )
+    monkeypatch.setenv("STORE_DB_PATH", str(db))
+    monkeypatch.delenv("BRIDGE", raising=False)
+    monkeypatch.delenv("BRIDGE_SCENARIO", raising=False)
+    assert main(["--reprocess", "audio"]) == 0
+    assert [row["id"] for row in store.list_pending()] == ["a1"]
+    assert "1 audio" in capsys.readouterr().out
+
+
+class EchoSTT:
+    def transcribe(self, audio_bytes, media_meta):
+        return Transcript(text=audio_bytes.decode())
+
+
+def test_a_deleted_media_file_does_not_block_the_rows_after_it(tmp_path):
+    store = Store(tmp_path / "m.db")
+    kept = tmp_path / "a2"
+    kept.write_bytes(b"new transcript")
+    for row_id, ts, path in (("a1", 1, tmp_path / "gone"), ("a2", 2, kept)):
+        store.upsert_message(
+            Message(
+                id=row_id,
+                chat_id="c",
+                sender_id="s",
+                ts=ts,
+                direction="in",
+                modality="audio",
+                content_text="old transcript",
+                media_path=str(path),
+                processed=0,
+            )
+        )
+    worker = Worker(None, store, stt=EchoSTT(), media_dir=tmp_path / "media")
+    assert worker.process_pending() == 2
+    assert store.get_message("a1")["content_text"] == "old transcript"
+    assert store.get_message("a2")["content_text"] == "new transcript"
+    assert store.list_pending() == []

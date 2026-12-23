@@ -13,6 +13,7 @@ escaped (`\n`, `\x1b`), so a queued text cannot forge a second queue entry or
 rewrite the terminal. Releasing a send prints the full escaped text and the
 chat first and asks for confirmation; without a terminal it needs `--yes`.
 
+`.env` in the current directory is read, without overriding the environment.
 The store comes from `STORE_DB_PATH` (default `/store/messages.db`). The
 bridge comes from `BRIDGE` (`telegram`, or `fake` with `BRIDGE_SCENARIO` for
 demo/test); with neither configured, approvals are
@@ -26,9 +27,11 @@ from __future__ import annotations
 
 import argparse
 import os
+import sqlite3
 import sys
 
 from shared.bridge_factory import BridgeConfigError, build_bridge
+from shared.env_file import load_dotenv
 from shared.store import DEFAULT_DB_PATH, Store
 
 from mcp_server.gate import SendGate
@@ -121,7 +124,18 @@ def main(argv: list[str] | None = None) -> int:
     if args.queue_id is None and (args.reject or args.yes):
         parser.error("--reject and --yes need a queue id")
 
-    store = Store(os.environ.get("STORE_DB_PATH", DEFAULT_DB_PATH))
+    load_dotenv()
+    db_path = os.environ.get("STORE_DB_PATH") or DEFAULT_DB_PATH
+    try:
+        store = Store(db_path)
+    except (PermissionError, sqlite3.OperationalError) as exc:
+        print(
+            f"error: cannot open the store at {db_path}: {exc}. Fix: set STORE_DB_PATH to a "
+            "database you can write (./data/store/messages.db for a run outside Docker), or use "
+            "`docker compose exec mcp python -m mcp_server.approve`.",
+            file=sys.stderr,
+        )
+        return 2
     try:
         bridge = _build_bridge()
     except BridgeConfigError as exc:

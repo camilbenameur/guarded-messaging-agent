@@ -220,7 +220,7 @@ Counted by `pytest --collect-only`, parametrized cases counted one by one: 425 d
 
 ## Quickstart
 
-Requirements: Python 3.12 (`python3`, with `venv`), `ffmpeg`. No API key needed (vision and drafts fall back to deterministic mocks).
+Requirements: Python 3.12 (`python3`, with `venv`), `ffmpeg`, and Docker with Compose 2.24+ (for the server). No API key needed (vision and drafts fall back to deterministic mocks).
 
 ```bash
 git clone https://github.com/camilbenameur/guarded-messaging-agent && cd guarded-messaging-agent
@@ -255,15 +255,22 @@ Optional. Everything above works without it. This reads **your own account's** c
    ```
 3. Log in once, interactively, in your own terminal (it asks for your phone number, the code Telegram sends to your other device, and your 2FA password if you have one, and writes `./data/telegram/gma.session`, mode 600):
    ```bash
-   pip install -e ./shared[telegram]
-   python -m shared.telegram_login            # offline check afterwards: --status
+   docker compose run --rm ingest python -m shared.telegram_login   # offline check afterwards: add --status
+   ```
+   This runs inside the `ingest` image, which has Telethon and reads `.env`. On Linux, Docker creates `./data` as root, so a login from the host cannot write there. Without Docker (running `python -m ingest` yourself), log in on the host:
+   ```bash
+   pip install -e "./shared[telegram]"
+   python -m shared.telegram_login
    ```
    If the code never arrives, see [Limits](#limits) (QR login).
-4. Start the stack: `docker compose up -d --build`. The worker (`python -m ingest`) polls every `INGEST_INTERVAL` seconds (default 30); the first poll looks back `TELEGRAM_BACKFILL_DAYS` (default 7). Queued sends are listed and released from inside the `mcp` container: `docker compose exec mcp python -m mcp_server.approve --list`, then `docker compose exec mcp python -m mcp_server.approve <id>`. The console prints the chat and the full text, escaped (queued text comes from a model or from other people, so control characters and newlines are shown as `\x1b` and `\n`, never interpreted), and asks `[y/N]` before it sends; in a script or without a terminal, pass `--yes`. Use `docker compose exec` with a terminal (not `-T`) to get the question.
+4. If you ran the stack with the default fake bridge first, its synthetic chats are still in the store (Telegram ingests anyway: each bridge keeps its own position). To start clean, run `docker compose down` and delete `./data/store` and `./data/media` (on Linux Docker created them as root: `sudo rm -rf data/store data/media`).
+5. Start the stack: `docker compose up -d --build`. The worker (`python -m ingest`) polls every `INGEST_INTERVAL` seconds (default 30); the first poll looks back `TELEGRAM_BACKFILL_DAYS` (default 7). Queued sends are listed and released from inside the `mcp` container: `docker compose exec mcp python -m mcp_server.approve --list`, then `docker compose exec mcp python -m mcp_server.approve <id>`. The console prints the chat and the full text, escaped (queued text comes from a model or from other people, so control characters and newlines are shown as `\x1b` and `\n`, never interpreted), and asks `[y/N]` before it sends; in a script or without a terminal, pass `--yes`. Use `docker compose exec` with a terminal (not `-T`) to get the question. Without Docker, run `STORE_DB_PATH=<your store> python -m mcp_server.approve <id>` from the repo root: it reads `.env` there, and the store otherwise defaults to `/store/messages.db`. Give `STORE_DB_PATH` on the command line rather than in `.env`, which the containers read too.
 
 The compose file mounts `./data/telegram` read-write into both containers (Telethon updates the session file, and the MCP server needs it to send after approval). Chat ids in the store are Telegram peer ids (users and groups by id, supergroups as `-100...`); policies and allowlists are keyed on them. Broadcast channels are skipped unless `TELEGRAM_INCLUDE_CHANNELS=1`. Use a throwaway or low-stakes account first.
 
-Set `ANTHROPIC_API_KEY` in `.env` (see `.env.example`) to switch from mocks to real captions (`CAPTION_MODEL`) and real drafts (`DRAFT_MODEL`). Approve or reject queued sends from the console: `docker compose exec mcp python -m mcp_server.approve --list`, then `<id>` or `--reject <id>`. To run the console without Docker, export `STORE_DB_PATH` and `BRIDGE` (plus the `TELEGRAM_*` or `BRIDGE_SCENARIO` settings it needs) in your shell first: it does not read `.env`.
+A voice note that cannot be transcribed is stored as `[voice note: transcription failed]` and the worker's log line gives the cause. Once it is fixed (network, disk space, or `WHISPER_MODEL` in `.env`, which needs `docker compose up -d ingest` to reach the worker), queue every voice note again with `docker compose run --rm ingest python -m ingest --reprocess audio`; the running worker transcribes them on its next poll.
+
+Set `ANTHROPIC_API_KEY` in `.env` (see `.env.example`) to switch from mocks to real captions (`CAPTION_MODEL`) and real drafts (`DRAFT_MODEL`). Approve or reject queued sends from the console: `docker compose exec mcp python -m mcp_server.approve --list`, then `<id>` or `--reject <id>`. Without Docker the console reads `.env` from the current directory (a variable already set wins), so with `BRIDGE=telegram` there a release from the host really sends, after the confirmation prompt.
 
 ### Configure a policy
 

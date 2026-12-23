@@ -23,22 +23,22 @@ from pathlib import Path
 from typing import Any
 
 from shared.bridge_factory import BridgeConfigError, telegram_credentials
-
-
-def _load_dotenv(path: Path = Path(".env")) -> None:
-    if not path.is_file():
-        return
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, _, value = line.partition("=")
-        os.environ.setdefault(key.strip(), value.strip().strip("'\""))
+from shared.env_file import load_dotenv
 
 
 def session_file(session_path: str) -> Path:
     p = Path(session_path)
     return p if p.suffix == ".session" else p.with_name(p.name + ".session")
+
+
+def _no_permission(target: Path) -> int:
+    print(
+        f"error: no permission on {target.parent}. Fix: Docker creates ./data as root, so log in "
+        "inside the container with `docker compose run --rm ingest python -m "
+        "shared.telegram_login`, or set TELEGRAM_SESSION_PATH to a directory you own.",
+        file=sys.stderr,
+    )
+    return 2
 
 
 def main(
@@ -56,7 +56,7 @@ def main(
     )
     args = parser.parse_args(argv)
 
-    _load_dotenv()
+    load_dotenv()
     try:
         api_id, api_hash, session_path = telegram_credentials(os.environ)
     except BridgeConfigError as exc:
@@ -65,14 +65,21 @@ def main(
     target = session_file(session_path)
 
     if args.status:
-        print(f"session file {target}: {'present' if target.exists() else 'missing'}")
-        return 0 if target.exists() else 1
+        try:
+            present = target.exists()
+        except PermissionError:
+            return _no_permission(target)
+        print(f"session file {target}: {'present' if present else 'missing'}")
+        return 0 if present else 1
 
     if client_factory is None and not sys.stdin.isatty():
         print("error: run this in an interactive terminal.", file=sys.stderr)
         return 2
-    target.parent.mkdir(parents=True, exist_ok=True)
-    os.chmod(target.parent, 0o700)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(target.parent, 0o700)
+    except PermissionError:
+        return _no_permission(target)
 
     if client_factory is None:
         from telethon import TelegramClient

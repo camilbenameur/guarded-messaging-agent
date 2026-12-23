@@ -6,10 +6,15 @@ through local faster-whisper; images through Claude vision when
 `ANTHROPIC_API_KEY` is set, a deterministic mock otherwise.
 `INGEST_INTERVAL` (seconds, default 30) is the poll period. Each bridge keeps
 its own cursor, so switching bridges on one store is safe.
+
+`python -m ingest --reprocess audio` (or `image`) marks every stored row of
+that modality pending again and exits; the worker derives its text again on its
+next poll.
 """
 
 from __future__ import annotations
 
+import argparse
 import logging
 import os
 import sys
@@ -61,7 +66,22 @@ def run(worker: Worker, interval: float, *, sleep=time.sleep, max_loops: int | N
         sleep(delay)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m ingest", description="Run the ingest worker.")
+    parser.add_argument(
+        "--reprocess",
+        choices=("audio", "image"),
+        help="mark every stored message of this kind pending again, then exit",
+    )
+    args = parser.parse_args(argv)
+    if args.reprocess:
+        store = Store(os.environ.get("STORE_DB_PATH", DEFAULT_DB_PATH))
+        count = store.reset_processed(args.reprocess)
+        print(
+            f"{count} {args.reprocess} message(s) marked pending; "
+            "the ingest worker processes them on its next poll."
+        )
+        return 0
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
         bridge = build_bridge()

@@ -292,6 +292,35 @@ def test_worker_cursor_persists_across_restart(tmp_path):
     )
 
 
+def _telegram_worker(bridge, store, tmp_path):
+    """The worker as `python -m ingest` builds it with BRIDGE=telegram."""
+    entry = pytest.importorskip("ingest.__main__")
+    return entry.Worker(
+        bridge,
+        store,
+        media_dir=tmp_path / "media",
+        cursor_key=entry.cursor_key_for({"BRIDGE": "telegram"}, store),
+    )
+
+
+def test_worker_ingests_from_a_store_first_used_by_the_fake_bridge(tmp_path):
+    from shared.store import Store
+
+    store = Store(tmp_path / "m.db")
+    store.set_cursor("default", "evt-013")  # what the default fake bridge leaves behind
+    bridge, _ = make_bridge(FakeTelegramClient(scenario_chats()))
+    assert _telegram_worker(bridge, store, tmp_path).run_once() == 5
+
+
+def test_worker_keeps_the_position_of_an_existing_telegram_store(tmp_path):
+    from shared.store import Store
+
+    store = Store(tmp_path / "m.db")
+    bridge, _ = make_bridge(FakeTelegramClient(scenario_chats()))
+    store.set_cursor("default", bridge.poll(None)[-1].id)  # saved before the key was split
+    assert _telegram_worker(bridge, store, tmp_path).run_once() == 0
+
+
 def test_download_media_returns_bytes_and_enforces_cap():
     voice = FakeMessage(2, T0, voice=object(), file=file_info(size=5), payload=b"OggS!")
     huge = FakeMessage(3, T0 + 1, voice=object(), file=file_info(size=10**9), payload=b"x")

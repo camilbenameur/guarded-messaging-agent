@@ -33,6 +33,7 @@ import pytest
 from shared.fake_bridge import FakeBridge
 from shared.store import Store
 
+from ingest import stt as stt_module
 from ingest.stt import FAILURE_TEXT, WhisperSTT, _ffmpeg_to_pcm16k_mono, _pcm_wav_to_float32
 from ingest.worker import Worker
 
@@ -242,3 +243,20 @@ def test_ffmpeg_that_runs_too_long_is_killed_and_transcribe_degrades(
     monkeypatch.setattr("ingest.stt._ffmpeg_to_pcm16k_mono", too_slow)
     result = WhisperSTT().transcribe(audio_bytes, {})
     assert result.text == FAILURE_TEXT and result.confidence == 0.0
+
+
+def test_a_model_load_failure_logs_its_cause(
+    stt_instance: WhisperSTT, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def no_model() -> None:
+        raise OSError("no space left on device")
+
+    monkeypatch.setattr(stt_module, "_ffmpeg_to_pcm16k_mono", lambda data: b"wav")
+    monkeypatch.setattr(stt_module, "_pcm_wav_to_float32", lambda data: _OneSample())
+    monkeypatch.setattr(stt_instance, "_load_model", no_model)
+    assert stt_instance.transcribe(b"ogg", {}).text == FAILURE_TEXT
+    assert "no space left on device" in caplog.text
+
+
+class _OneSample:
+    size = 1

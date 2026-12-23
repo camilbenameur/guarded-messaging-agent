@@ -193,7 +193,7 @@ class WhisperSTT:
             ValueError,
             wave.Error,
         ) as exc:
-            logger.warning("stt.normalize_failed", extra={"error": str(exc)})
+            logger.warning("stt.normalize_failed error=%r", exc)
             return _FAILURE
 
         if audio.size == 0:
@@ -205,7 +205,7 @@ class WhisperSTT:
             segments_iter, info = model.transcribe(audio, vad_filter=True)
             segments = list(segments_iter)
         except Exception as exc:  # faster-whisper/ctranslate2 failure: degrade, don't poison loop
-            logger.warning("stt.transcribe_failed", extra={"error": str(exc)})
+            logger.warning("stt.transcribe_failed error=%r", exc)
             return _FAILURE
 
         text = " ".join(seg.text.strip() for seg in segments).strip()
