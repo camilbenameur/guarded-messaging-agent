@@ -243,6 +243,16 @@ def _block(parent: dict, key: str) -> dict:
     return value
 
 
+def _flag(parent: dict, key: str) -> bool:
+    """A true/false switch. Absent means false; anything that is not a boolean
+    (`0`, `""`, `[]`, `null`) is malformed, never "rule off".
+    """
+    value = parent.get(key, False)
+    if not isinstance(value, bool):
+        raise TypeError(f"{key} must be true or false")
+    return value
+
+
 def evaluate(policy: Any, context: SendContext) -> Decision:
     """Evaluate `policy`; a policy the evaluator cannot interpret (wrong types
     in any field) is a hard ``deny`` instead of an exception, so a malformed
@@ -283,10 +293,7 @@ def _evaluate(policy: Any, context: SendContext) -> Decision:
 
     # mode == MODE_AUTO (auto-validated): auto only if *all* conditions hold.
     auto_reply = _block(policy, "auto_reply")
-    enabled = auto_reply.get("enabled", False)
-    if not isinstance(enabled, bool):
-        raise TypeError("auto_reply.enabled must be true or false")
-    if not enabled:
+    if not _flag(auto_reply, "enabled"):
         return Decision("queue", "auto_reply.enabled is false — queued for human approval")
 
     # Every rule below runs only if the policy asks for it, so the allow reason
@@ -294,7 +301,7 @@ def _evaluate(policy: Any, context: SendContext) -> Decision:
     ran: list[str] = []
 
     never_when = _block(auto_reply, "never_when")
-    if never_when.get("contains_money_or_credentials"):
+    if _flag(never_when, "contains_money_or_credentials"):
         ran.append("money/credentials content")
         hit = contains_money_or_credentials(context.text)
         if hit is not None:
@@ -303,11 +310,11 @@ def _evaluate(policy: Any, context: SendContext) -> Decision:
                 f"never_when: content matches money/credentials heuristic ({hit}) — "
                 "auto blocked, human approval required",
             )
-    if never_when.get("is_group"):
+    if _flag(never_when, "is_group"):
         ran.append("group chat")
         if context.is_group:
             return Decision("queue", "never_when: group chat — auto-reply blocked")
-    if never_when.get("first_message_from_contact"):
+    if _flag(never_when, "first_message_from_contact"):
         ran.append("first contact")
         if context.is_first_contact:
             return Decision(
@@ -343,7 +350,7 @@ def _evaluate(policy: Any, context: SendContext) -> Decision:
                 f"allow_when: confidence {context.confidence!r} below minimum "
                 f"{confidence_min} — queued",
             )
-    if allow_when.get("business_hours_only"):
+    if _flag(allow_when, "business_hours_only"):
         ran.append("business hours")
         now = time.time() if context.now is None else context.now
         hour = time.gmtime(now).tm_hour

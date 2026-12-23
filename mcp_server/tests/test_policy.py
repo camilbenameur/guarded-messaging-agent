@@ -139,6 +139,21 @@ def test_policy_block_that_is_not_an_object_denies(key: str, junk: object) -> No
     assert evaluate(policy, SendContext(chat_id="c", text="hi", now=0)).outcome == "deny"
 
 
+@pytest.mark.parametrize("junk", ["false", 1, 0, "", None, []])
+@pytest.mark.parametrize(
+    ("block", "key"),
+    [
+        ("never_when", "contains_money_or_credentials"),
+        ("never_when", "is_group"),
+        ("never_when", "first_message_from_contact"),
+        ("allow_when", "business_hours_only"),
+    ],
+)
+def test_rule_switch_that_is_not_a_boolean_denies(block: str, key: str, junk: object) -> None:
+    policy = {"mode": "auto", "auto_reply": {"enabled": True, block: {key: junk}}}
+    assert evaluate(policy, ctx()).outcome == "deny"
+
+
 def test_docstring_example_can_allow_once_switched_to_auto() -> None:
     doc = policy_module.__doc__ or ""
     block = doc[doc.index("    {") : doc.index("\n    }\n") + len("\n    }")]
