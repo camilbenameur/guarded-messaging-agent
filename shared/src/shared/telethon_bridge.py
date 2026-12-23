@@ -32,6 +32,11 @@ Design points
   `tg.<unix ts>.<chat id>.<message id>`. `poll(after)` returns events whose
   `(ts, chat, message id)` is strictly greater than the cursor's, oldest first.
   A malformed cursor raises `UnknownCursorError`.
+- **A poll stops at its own start.** Chats are read one after the other but
+  share one cursor, so a message arriving in a chat already read, older than one
+  still to be read, would be jumped over. Events newer than the start of the
+  poll minus `settle_seconds` are left for the next poll. The margin covers a
+  local clock running ahead of Telegram's by up to that much.
 - **First run does not backfill the whole account.** With no cursor it looks back
   `backfill_days` (default 7) and at most `per_chat_limit` messages per chat.
 
@@ -76,6 +81,7 @@ DEFAULT_MAX_EVENTS = 500
 DEFAULT_MAX_MEDIA_BYTES = 25 * 1024 * 1024
 DEFAULT_MAX_FLOOD_WAIT = 900.0
 DEFAULT_MAX_FLOOD_RETRIES = 3
+DEFAULT_SETTLE_SECONDS = 5
 
 Key = tuple[int, str, int]  # (ts, chat_id, message_id)
 
@@ -219,6 +225,7 @@ class TelethonBridge:
         max_media_bytes: int = DEFAULT_MAX_MEDIA_BYTES,
         max_flood_wait: float = DEFAULT_MAX_FLOOD_WAIT,
         max_flood_retries: int = DEFAULT_MAX_FLOOD_RETRIES,
+        settle_seconds: int = DEFAULT_SETTLE_SECONDS,
         include_channels: bool = False,
         include_service_chat: bool = False,
         keep_connected: bool = False,
@@ -241,6 +248,7 @@ class TelethonBridge:
         self.max_media_bytes = max_media_bytes
         self.max_flood_wait = max_flood_wait
         self.max_flood_retries = max_flood_retries
+        self.settle_seconds = settle_seconds
         self.include_channels = include_channels
         self.include_service_chat = include_service_chat
         self.keep_connected = keep_connected
@@ -380,6 +388,8 @@ class TelethonBridge:
     async def _poll(self, client: Any, cursor: Key | None) -> list[BridgeEvent]:
         since = cursor[0] if cursor else int(self._clock() - self.backfill_days * 86400)
         offset = datetime.fromtimestamp(since - 1, UTC)  # exclusive bound, keep same-second msgs
+        # Read before the first request: nothing newer may move the cursor (see the docstring).
+        newest = int(self._clock()) - self.settle_seconds
 
         async def list_dialogs() -> list[Any]:
             return [d async for d in client.iter_dialogs()]
@@ -419,7 +429,7 @@ class TelethonBridge:
             if len(msgs) >= self.per_chat_limit and last_seen is not None:
                 horizon = last_seen if horizon is None else min(horizon, last_seen)
 
-        collected.sort(key=lambda kv: kv[0])
+        collected = sorted((kv for kv in collected if kv[0][0] <= newest), key=lambda kv: kv[0])
         if horizon is not None:  # a limited chat may have more: don't skip past its tail
             collected = [kv for kv in collected if kv[0] <= horizon]
         return [ev for _, ev in collected[: self.max_events]]

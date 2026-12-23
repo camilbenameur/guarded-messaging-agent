@@ -380,3 +380,34 @@ def test_service_chat_env_var_reaches_the_bridge():
     assert build_bridge(env).include_service_chat is False  # type: ignore[union-attr]
     on = build_bridge({**env, "GMA_INGEST_SERVICE_CHAT": "1"})
     assert on.include_service_chat is True  # type: ignore[union-attr]
+
+
+def test_messages_arriving_during_a_poll_are_not_skipped():
+    now = [NOW]
+
+    class ArrivesMidPoll(FakeTelegramClient):
+        """A lands in the first chat after it was read, B in the second before it is."""
+
+        arrived = False
+
+        async def iter_messages(self, entity, **kw):
+            async for m in super().iter_messages(entity, **kw):
+                yield m
+            if entity == 1 and not self.arrived:
+                self.arrived = True
+                self.chats[1].messages.append(FakeMessage(2, NOW + 1, "late A"))
+                self.chats[2].messages.append(FakeMessage(2, NOW + 2, "late B"))
+                now[0] = NOW + 3
+
+    client = ArrivesMidPoll(
+        [
+            FakeChat(1, [FakeMessage(1, NOW - 60, "a")]),
+            FakeChat(2, [FakeMessage(1, NOW - 50, "b")]),
+        ]
+    )
+    bridge = TelethonBridge(1, "h", "x", client_factory=lambda: client, clock=lambda: now[0])
+
+    first = bridge.poll(None)
+    assert [e.text for e in first] == ["a", "b"]
+    now[0] = NOW + 60
+    assert [e.text for e in bridge.poll(first[-1].id)] == ["late A", "late B"]
