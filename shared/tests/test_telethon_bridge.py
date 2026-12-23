@@ -215,6 +215,16 @@ def test_skipped_messages_do_not_fill_the_per_chat_limit():
     assert bridge.poll(events[-1].id) == []
 
 
+def test_reading_a_chat_asks_for_no_pause_between_requests():
+    client = FakeTelegramClient(scenario_chats())
+    bridge, _ = make_bridge(client)
+
+    bridge.poll(None)
+
+    # None would make Telethon sleep 1 s per chat, since the iterator has no limit.
+    assert client.wait_times and set(client.wait_times) == {0}
+
+
 def test_bad_cursor_raises():
     bridge, _ = make_bridge(FakeTelegramClient([]))
     with pytest.raises(UnknownCursorError):

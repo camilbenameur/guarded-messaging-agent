@@ -408,7 +408,11 @@ class TelethonBridge:
                 found: list[tuple[Key, BridgeEvent]] = []
                 # No `limit` on the iterator: `per_chat_limit` counts new events, or a
                 # run of skipped messages would fill it and stall the cursor for good.
-                async for msg in client.iter_messages(entity, offset_date=offset, reverse=True):
+                # `wait_time=0`: with no limit Telethon would sleep 1 s between requests,
+                # so on every chat read, while the session lock is held.
+                async for msg in client.iter_messages(
+                    entity, offset_date=offset, reverse=True, wait_time=0
+                ):
                     key: Key = (_msg_ts(msg), chat_id, int(msg.id))
                     if cursor is not None and key <= cursor:
                         continue
