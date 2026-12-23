@@ -435,6 +435,13 @@ def test_a_full_page_of_service_messages_does_not_freeze_the_cursor():
     assert _drain(bridge) == ["after the joins", "q"]
 
 
+def test_reading_past_pages_of_service_messages_is_paced():
+    noisy = FakeChat(1, [*_service_messages(9), FakeMessage(10, T0 + 10, "after the joins")])
+    bridge, sleeps = make_bridge(FakeTelegramClient([noisy]), per_chat_limit=4)
+    assert [e.text for e in bridge.poll(None)] == ["after the joins"]
+    assert sleeps.calls == [1.0, 1.0]
+
+
 def test_a_chat_holding_only_service_messages_does_not_hold_back_the_others():
     noisy = FakeChat(1, _service_messages(9))
     quiet = FakeChat(2, [FakeMessage(1, T0 + 100, "q")])

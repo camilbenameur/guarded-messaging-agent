@@ -513,7 +513,8 @@ class TelethonBridge:
 
                 A page stops at `per_chat_limit` messages, but not before it holds
                 an event: service and unsupported messages give none, so a page
-                made only of them would never move the cursor.
+                made only of them would never move the cursor. Reading past a page
+                like that pauses a second per page, since Telethon does not pace it.
                 """
                 events: list[tuple[Key, BridgeEvent]] = []
                 read = 0
@@ -529,6 +530,8 @@ class TelethonBridge:
                             events.append((key, ev))
                     if events and read >= self.per_chat_limit:
                         return events, key
+                    if read % self.per_chat_limit == 0:  # a whole page with nothing in it
+                        await self._sleep(1.0)
                 return events, None  # read to the end: nothing to hold the others back for
 
             events, last_seen = await self._retry(fetch)
