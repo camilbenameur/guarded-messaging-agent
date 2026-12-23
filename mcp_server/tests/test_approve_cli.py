@@ -186,6 +186,17 @@ def test_release_preview_is_escaped_too(
     assert "\x1b" not in out and len([x for x in out.splitlines() if x.startswith("[")]) == 1
 
 
+def test_release_preview_shows_the_whole_text_however_long(
+    store: Store, bridge: FakeBridge, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True, raising=False)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "n")
+    queue_id = _queue(store, "x" * 5000 + " and one last thing")
+    assert main([str(queue_id)]) == 1
+    out = capsys.readouterr().out
+    assert "and one last thing" in out and "more characters" not in out
+
+
 def test_untrusted_chat_id_and_reason_are_escaped(store: Store, capsys) -> None:
     store.enqueue_send("c\x1b[2J\n[7] chat=x", "hi", reason="r\nline2", ts=1)
     assert main(["--list"]) == 0

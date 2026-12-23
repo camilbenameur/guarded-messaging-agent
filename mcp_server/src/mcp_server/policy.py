@@ -9,9 +9,7 @@ stored on the chat row (`shared.store.Store.get_policy`/`set_policy`):
       "auto_reply": {
         "enabled": false,
         "allow_when": {
-          "sender_in": [123456789, "@alice"],
-          "intent_in": ["logistique", "confirmation_rdv"],
-          "confidence_min": 0.85,
+          "sender_in": ["123456789"],       # chat ids, not @usernames
           "business_hours_only": true
         },
         "never_when": {
@@ -22,6 +20,10 @@ stored on the chat row (`shared.store.Store.get_policy`/`set_policy`):
       },
       "rate_limit": { "max_auto_per_hour": 3 }
     }
+
+`allow_when` also reads `intent_in` (a list of intents) and `confidence_min` (a
+number). Nothing supplies an intent or a confidence to the `send_message` tool
+today, so a policy that sets either of them queues every send.
 
 `evaluate(policy, context)` maps a send request onto one of three outcomes:
 
@@ -127,21 +129,23 @@ _IBAN_MIN_DIGITS = 8
 # so an expiry or CVC written after a card number does not either. Phone numbers
 # (~10-12 digits) and dates stay below the threshold.
 _CARD_RE = re.compile(r"(?<![\dA-Za-z])\d(?:[ .\-_]{0,3}\d){12,18}(?![\dA-Za-z])")
-# Currency amounts: a symbol or currency code next to digits, or a currency word
-# / slang ("300 balles") after a number; "k" / "m" may follow the number
-# ("300k€", "20k euros").
+# Currency amounts: a symbol or currency code next to digits, or a currency code,
+# word or slang ("300 balles") after a number, possibly behind a multiplier
+# ("5k EUR", "2 million euros", "300k€").
+_CURRENCY_WORDS = r"(?:EUR|USD|GBP|CHF|euros?|dollars?|francs?|bucks?|pounds?|balles?)\b"
 _AMOUNT_RE = re.compile(
-    r"(?:[€$£]\s?\d|\d\s?(?:[km]\s?)?[€$£]"
+    r"(?:[€$£]\s?\d|\d\s?[€$£]"
     r"|\b(?:EUR|USD|GBP|CHF)\s?\d"
-    r"|\b\d+(?:[.,]\d+)?\s?(?:[km]\s?)?"
-    r"(?:EUR|USD|GBP|CHF|euros?|dollars?|bucks?|pounds?|balles?)\b)",
+    rf"|\d\s?(?:k|m|thousand|millions?)\s?(?:[€$£]|{_CURRENCY_WORDS})"
+    rf"|\b\d+(?:[.,]\d+)?\s?{_CURRENCY_WORDS})",
     re.IGNORECASE,
 )
-# A "code" followed by a short number, with an optional "is" and / or ":" / "="
-# between, the digits possibly grouped ("code: 604417", "code is: 998877",
-# "code 604 417", "code is 12.34").
+# A "code" or "PIN" followed by a short number, with an optional ":" / "is" / "="
+# (or both) between, the digits possibly grouped ("code: 604417",
+# "code is: 998877", "PIN 4821", "code 604 417", "code is 12.34").
 _CODE_NUMBER_RE = re.compile(
-    r"\bcode\b ?(?:(?:is|est) ?)?(?:[:=#-] ?)?(?:\d(?:[ -]?\d){3,7}|\d{2,4}[ .\-]\d{2,4})\b"
+    r"\b(?:code|pin)\b\s*(?:(?:[:=#-]|is|est)\s*){0,2}"
+    r"(?:\d(?:[ -]?\d){3,7}|\d{2,4}[ .\-]\d{2,4})\b"
 )
 _CREDENTIAL_KEYWORDS: tuple[str, ...] = (
     "iban",
@@ -243,8 +247,9 @@ def _match_content(text: str) -> str | None:
 # -- strict shape of an auto policy ---------------------------------------------
 
 # Every rule is opt-in per key, so a mistyped key or value would silently drop a
-# guard. An auto policy may hold only these keys, with these types; `None`
-# counts as absent.
+# guard. An auto policy may hold only these keys, with these types. A block or a
+# true/false switch set to `None` is malformed, never "rule off"; a `None` value
+# (list or number) counts as absent.
 _AUTO_POLICY_SHAPE: dict[str, Any] = {
     "mode": str,
     "auto_reply": {
@@ -274,7 +279,8 @@ def _shape_problem(value: Any, shape: Any, path: str = "") -> str | None:
             where = f"{path}.{key}" if path else str(key)
             if key not in shape:
                 return f"unknown key {where!r}"
-            if item is not None:
+            expected = shape[key]
+            if item is not None or expected is bool or isinstance(expected, dict):
                 problem = _shape_problem(item, shape[key], where)
                 if problem is not None:
                     return problem

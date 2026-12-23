@@ -462,7 +462,7 @@ def test_process_pending_applies_configured_hooks_and_marks_processed(
     image_msg = store.get_message("evt-004")
     assert image_msg is not None
     assert image_msg["processed"] == 1
-    assert image_msg["content_text"] == "[image] a description"
+    assert image_msg["content_text"] == "[image] a description\ntext in image: OCR TEXT"
     assert image_msg["media_meta"]["ocr"] == "OCR TEXT"
 
     # Transcribed/captioned content must be searchable, per the content_text
@@ -966,3 +966,82 @@ def test_a_hook_that_always_fails_costs_a_few_calls_per_pass(
     assert vision.seen == [b"0", b"1", b"2"]
     worker.process_pending()  # the untried rows go first, then the oldest failure
     assert vision.seen[3:] == [b"3", b"4", b"0"]
+
+
+@pytest.mark.parametrize(
+    ("modality", "media_ref"),
+    [
+        ("image", "images/text_rdv.png"),
+        ("audio", "audio/fr_meeting.ogg"),
+        ("doc", None),
+        ("video", None),
+    ],
+)
+def test_sender_caption_is_searchable_before_and_after_derivation(
+    tmp_path: Path, store: Store, media_dir: Path, modality: str, media_ref: str | None
+) -> None:
+    event = {
+        "id": "evt-cap-1",
+        "chat_id": "chat_x",
+        "sender_id": "x",
+        "ts": 1_700_000_000,
+        "direction": "in",
+        "modality": modality,
+        "text": None,
+        "media_ref": media_ref,
+        "media_meta": {"caption": "quittance pour mars"},
+    }
+    path = tmp_path / "scenario.json"
+    path.write_text(json.dumps([event]), encoding="utf-8")
+    bridge = FakeBridge(path, fixtures_dir=FIXTURES_DIR)
+    worker = _worker(bridge, store, media_dir, stt=_FakeStt(), vision=_FakeVision())
+
+    worker.run_once()
+    assert [r["id"] for r in store.search("quittance")] == ["evt-cap-1"]
+
+    worker.process_pending()
+    assert [r["id"] for r in store.search("quittance")] == ["evt-cap-1"]
+    assert "sender caption: quittance pour mars" in store.get_message("evt-cap-1")["content_text"]
+
+
+class _NoFileBridge(FakeBridge):
+    """Every download fails with `error`; polling is the ordinary replay."""
+
+    def __init__(self, scenario_path: Path, error: Exception) -> None:
+        super().__init__(scenario_path)
+        self.error = error
+
+    def download_media(self, media_ref: str) -> bytes:
+        raise self.error
+
+
+def test_undownloadable_media_does_not_hold_the_cursor(store: Store, media_dir: Path) -> None:
+    bridge = _NoFileBridge(SCENARIO_PATH, MediaUnavailable("not downloaded"))
+    worker = _worker(bridge, store, media_dir, stt=_FakeStt(), vision=_FakeVision())
+
+    assert worker.run_once() == len(bridge.events)
+    assert worker.process_pending() == 0
+
+    assert store.get_cursor(worker.cursor_key) == bridge.events[-1].id
+    assert all(store.get_message(e.id) is not None for e in bridge.events)
+    audio = store.get_message("evt-002")
+    assert audio["content_text"] == "[voice note: not downloaded]"
+    assert audio["processed"] == 1 and audio["media_path"] is None
+    assert store.get_message("evt-004")["content_text"] == "[image: not downloaded]"
+
+    # Nothing to derive from, so a backfill leaves the row alone.
+    assert worker.reprocess("audio") == 0
+    assert worker.process_pending() == 0
+
+
+def test_transport_error_on_download_still_holds_the_cursor(
+    store: Store, media_dir: Path
+) -> None:
+    bridge = _NoFileBridge(SCENARIO_PATH, ConnectionError("network down"))
+    worker = _worker(bridge, store, media_dir)
+
+    with pytest.raises(ConnectionError):
+        worker.run_once()
+    # saved up to the last stored event, never past the one that failed
+    assert store.get_cursor(worker.cursor_key) == bridge.events[0].id
+    assert store.get_message(bridge.events[1].id) is None

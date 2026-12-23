@@ -5,11 +5,14 @@ behind the send gate. Adversarial end-to-end coverage lives in
 
 from __future__ import annotations
 
+import json
+import re
 from datetime import UTC, datetime
 from typing import Any
 
 import pytest
 
+from mcp_server import policy as policy_module
 from mcp_server.policy import Decision, SendContext, contains_money_or_credentials, evaluate
 
 NOON = int(datetime(2025, 7, 7, 12, 0, tzinfo=UTC).timestamp())
@@ -119,6 +122,46 @@ def test_malformed_policy_values_deny_instead_of_raising() -> None:
         decision = evaluate(policy, ctx)
         assert decision.outcome == "deny", policy
         assert "malformed policy" in decision.reason
+
+
+@pytest.mark.parametrize("junk", ["false", "true", 1, 0, "", None, [], {}])
+def test_enabled_that_is_not_a_boolean_denies(junk: object) -> None:
+    policy = {"mode": "auto", "auto_reply": {"enabled": junk}}
+    assert evaluate(policy, SendContext(chat_id="c", text="hi", now=0)).outcome == "deny"
+
+
+@pytest.mark.parametrize("junk", [[], "", False, None, 0, ["is_group"]])
+@pytest.mark.parametrize("key", ["auto_reply", "never_when", "allow_when", "rate_limit"])
+def test_policy_block_that_is_not_an_object_denies(key: str, junk: object) -> None:
+    policy: dict = {"mode": "auto", "auto_reply": {"enabled": True}}
+    target = policy["auto_reply"] if key in ("never_when", "allow_when") else policy
+    target[key] = junk
+    assert evaluate(policy, SendContext(chat_id="c", text="hi", now=0)).outcome == "deny"
+
+
+@pytest.mark.parametrize("junk", ["false", 1, 0, "", None, []])
+@pytest.mark.parametrize(
+    ("block", "key"),
+    [
+        ("never_when", "contains_money_or_credentials"),
+        ("never_when", "is_group"),
+        ("never_when", "first_message_from_contact"),
+        ("allow_when", "business_hours_only"),
+    ],
+)
+def test_rule_switch_that_is_not_a_boolean_denies(block: str, key: str, junk: object) -> None:
+    policy = {"mode": "auto", "auto_reply": {"enabled": True, block: {key: junk}}}
+    assert evaluate(policy, ctx()).outcome == "deny"
+
+
+def test_docstring_example_can_allow_once_switched_to_auto() -> None:
+    doc = policy_module.__doc__ or ""
+    block = doc[doc.index("    {") : doc.index("\n    }\n") + len("\n    }")]
+    policy = json.loads(re.sub(r"#[^\n]*", "", block))
+    policy["mode"] = "auto"
+    policy["auto_reply"]["enabled"] = True
+    decision = evaluate(policy, ctx(chat_id="123456789"))
+    assert decision.outcome == "allow", decision.reason
 
 
 # -- boundaries ---------------------------------------------------------------------
@@ -250,9 +293,8 @@ def test_mistyped_auto_policy_is_denied(policy: dict[str, Any]) -> None:
     assert "malformed policy" in decision.reason
 
 
-def test_null_sections_and_values_count_as_absent() -> None:
-    policy = {
-        **_auto(never_when=None, allow_when={"sender_in": None, "confidence_min": None}),
-        "rate_limit": None,
-    }
+def test_null_values_count_as_absent_but_null_blocks_deny() -> None:
+    policy = _auto(allow_when={"sender_in": None, "confidence_min": None})
     assert evaluate(policy, ctx()).outcome == "allow"
+    for broken in (_auto(never_when=None), {**_auto(), "rate_limit": None}):
+        assert evaluate(broken, ctx()).outcome == "deny"

@@ -309,3 +309,18 @@ def test_claim_queued_send_is_a_single_winner_compare_and_set(tmp_path) -> None:
     )
     assert store.claim_queued_send(queue_id) is False
     assert store.claim_queued_send(9999) is False
+
+
+def test_list_messages_pages_through_messages_sharing_a_second_claims_vs_code(store: Store) -> None:
+    ids = [f"a{i}" for i in range(8, 13)]  # "a10" sorts before "a9" as a string
+    for message_id in ids:
+        store.upsert_message(_msg(id=message_id, ts=1_700_000_000))
+
+    seen: list[str] = []
+    page = store.list_messages("chat-1", limit=2)
+    while page:
+        seen += [m["id"] for m in page]
+        last = page[-1]
+        page = store.list_messages("chat-1", before=last["ts"], before_id=last["id"], limit=2)
+
+    assert seen == ids[::-1]

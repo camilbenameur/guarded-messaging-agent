@@ -10,7 +10,10 @@ Routing per modality:
 - `doc`/`video`   -> `content_text = "[attachment: <name>]"`, `processed = 1`
                      immediately (no derivation needed).
 
-A media caption is appended to `content_text` as a `caption: ...` line.
+A caption the sender typed under any media (`media_meta["caption"]`) is kept
+in `content_text` on its own `sender caption:` line, before and after
+derivation, so it is searchable and reaches drafts and summaries. Text the
+vision hook reads inside an image follows on a `text in image:` line.
 
 `Worker` is constructed with the `Bridge` and `Store`, plus two
 *optional* hooks, `stt` and `vision`, that `process_pending()` calls if
@@ -237,7 +240,7 @@ class Worker:
                     ts=event.ts,
                     direction=event.direction,
                     modality=event.modality,
-                    content_text=_with_caption(content_text, media_meta),
+                    content_text=_content_text(content_text, media_meta),
                     media_path=str(media_path) if media_path is not None else None,
                     media_meta=media_meta,
                     processed=processed,
@@ -252,7 +255,7 @@ class Worker:
                     ts=event.ts,
                     direction=event.direction,
                     modality=event.modality,
-                    content_text=_with_caption(
+                    content_text=_content_text(
                         f"[attachment: {_attachment_name(event)}]", media_meta
                     ),
                     media_meta=media_meta,
@@ -353,9 +356,9 @@ class Worker:
         """
         placeholder = _PLACEHOLDER_TEXT[row["modality"]]
         meta = row.get("media_meta")
-        if row["content_text"] == _with_caption(placeholder, meta):
+        if row["content_text"] == _content_text(placeholder, meta):
             failed = _FAILED_TEXT[row["modality"]]
-            self.store.finish_processing(row["id"], _with_caption(failed, meta))
+            self.store.finish_processing(row["id"], _content_text(failed, meta))
         else:
             self.store.mark_processed(row["id"])
 
@@ -381,7 +384,7 @@ class Worker:
             media_meta["confidence"] = result.confidence
         if result.duration is not None:
             media_meta["duration"] = result.duration
-        content_text = _with_caption(result.text, original_meta)
+        content_text = _content_text(result.text, original_meta)
         self.store.finish_processing(row["id"], content_text, media_meta or None)
         return True
 
@@ -413,7 +416,7 @@ class Worker:
             media_meta["ocr"] = result.ocr
         if result.confidence is not None:
             media_meta["confidence"] = result.confidence
-        content_text = _with_caption(f"[image] {result.text}", original_meta)
+        content_text = _content_text(f"[image] {result.text}", original_meta, result.ocr)
         self.store.finish_processing(row["id"], content_text, media_meta or None)
         self._captioned_count += 1
         return True
@@ -429,12 +432,18 @@ class Worker:
             raise MediaMissing(f"media file of message {row['id']!r} is gone") from exc
 
 
-def _with_caption(content_text: str, media_meta: dict[str, Any] | None) -> str:
-    """Add what the sender wrote under the media: search and the MCP tools that
-    draft or summarize only read `content_text`.
+def _content_text(main: str, media_meta: dict[str, Any] | None, ocr: str | None = None) -> str:
+    """`main` (placeholder, transcript or description) plus the other words the
+    message carries: the sender's caption and the text read in an image. Search
+    and the MCP tools that draft or summarize only read `content_text`.
     """
+    lines = [main]
     caption = (media_meta or {}).get("caption")
-    return f"{content_text}\ncaption: {caption}" if caption else content_text
+    if caption:
+        lines.append(f"sender caption: {caption}")
+    if ocr:
+        lines.append(f"text in image: {ocr}")
+    return "\n".join(lines)
 
 
 def _attachment_name(event: BridgeEvent) -> str:

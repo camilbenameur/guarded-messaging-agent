@@ -217,6 +217,19 @@ def test_list_messages_honours_before_and_limit(mcp: MCPServer) -> None:
     assert by_id == older
 
 
+def test_list_messages_pages_within_one_second(mcp: MCPServer, store: Store) -> None:
+    for i in (40, 41, 42):
+        store.upsert_message(
+            Message(f"m{i}", "chat-3", "alice", 1_700_000_000, "in", "text", "album", processed=1)
+        )
+    first = rows(mcp, "list_messages", chat_id="chat-3", limit=2)
+    last = first[-1]
+    rest = rows(
+        mcp, "list_messages", chat_id="chat-3", before=last["ts"], before_id=last["id"], limit=2
+    )
+    assert [m["id"] for m in first + rest] == ["m42", "m41", "m40"]
+
+
 def test_search_messages_can_be_scoped_to_one_chat(mcp: MCPServer) -> None:
     everywhere = {m["id"] for m in rows(mcp, "search_messages", query="number 3")}
     assert everywhere == {"m3", "m20"}
@@ -245,3 +258,12 @@ def test_get_media_returns_path_and_meta_or_a_clear_error(mcp: MCPServer, store:
         call(mcp, "get_media", message_id="m1")
     with pytest.raises(ToolError, match="no message"):
         call(mcp, "get_media", message_id="nope")
+
+
+@pytest.mark.parametrize("modality", ["doc", "video", "image"])
+def test_get_media_says_when_a_file_was_not_downloaded(
+    mcp: MCPServer, store: Store, modality: str
+) -> None:
+    store.upsert_message(_msg(31, modality=modality))
+    with pytest.raises(ToolError, match="not downloaded"):
+        call(mcp, "get_media", message_id="m31")

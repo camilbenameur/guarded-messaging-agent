@@ -330,8 +330,8 @@ class Store:
         return [self._message_row(r) for r in rows]
 
     def reset_processed(self, modality: Modality) -> int:
-        """Reset every row of `modality` back to `processed = 0` — backs the
-        ingestion worker's `--reprocess` backfill: recompute derived
+        """Reset every row of `modality` back to `processed = 0` — backs
+        `ingest.worker.Worker.reprocess`: recompute derived
         text for a modality after a prompt/model change. Rows with no media
         file are left alone: there is nothing to derive from. Returns the
         number of rows touched.
@@ -357,12 +357,16 @@ class Store:
     ) -> list[dict[str, Any]]:
         """Most recent messages in a chat, newest first. To page back, pass
         `before_id`, the id of the oldest message already seen; `before` alone
-        (exclusive upper bound on `ts`) skips the rest of that second. An
-        unknown `before_id` returns nothing.
+        (exclusive upper bound on `ts`) skips the rest of that second. Both
+        together, `before` being the ts of `before_id`, mean the same as
+        `before_id` alone. An unknown `before_id` returns nothing.
         """
         sql = "SELECT * FROM messages WHERE chat_id = ?"
         params: list[Any] = [chat_id]
-        if before is not None:
+        if before is not None and before_id is not None:
+            sql += " AND (ts < ? OR ts = (SELECT ts FROM messages WHERE id = ?)) AND ts <= ?"
+            params.extend([before, before_id, before])
+        elif before is not None:
             sql += " AND ts < ?"
             params.append(before)
         if before_id is not None:

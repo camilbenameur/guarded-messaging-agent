@@ -123,18 +123,24 @@ def create_mcp_server(
 
     @mcp.tool()
     def get_media(message_id: str) -> dict[str, Any]:
-        """Return the stored media for one message: its on-disk path and
-        best-effort metadata (duration, mime, dims). Call this when a
-        message's modality is audio/image/doc/video and you need the raw file
-        itself, not just its derived content_text (transcript/caption) —
-        e.g. to re-listen to a voice note or inspect an image directly.
+        """Return where the server stored one message's media, with best-effort
+        metadata (duration, mime, dims). Only voice notes and images are
+        downloaded; documents and videos are not, so for them there is only the
+        name and metadata already in the message. The result is a path on the
+        server, not the file's content.
         """
         message = store.get_message(message_id)
         if message is None:
             raise ToolError(f"no message with id {message_id!r}")
         media_path = message.get("media_path")
         if media_path is None:
-            raise ToolError(f"message {message_id!r} has no attached media")
+            modality = message["modality"]
+            if modality == "text":
+                raise ToolError(f"message {message_id!r} has no attached media")
+            raise ToolError(
+                f"the {modality} file of message {message_id!r} was not downloaded "
+                "(only voice notes and images within the size cap are)"
+            )
         return {
             "message_id": message_id,
             "media_path": media_path,

@@ -80,7 +80,10 @@ def test_headline_ingest_process_pending_search_finds_image_by_caption(
     msg = store.get_message("evt-004")
     assert msg is not None
     assert msg["processed"] == 1
-    assert msg["content_text"] == "[image] a handwritten note reading RDV vendredi 14h - Salle B"
+    assert msg["content_text"] == (
+        "[image] a handwritten note reading RDV vendredi 14h - Salle B\n"
+        "text in image: RDV vendredi 14h - Salle B"
+    )
     assert msg["media_meta"]["kind"] == "image"
     assert msg["media_meta"]["ocr"] == "RDV vendredi 14h - Salle B"
     assert msg["media_meta"]["confidence"] == 0.93
@@ -95,6 +98,21 @@ def test_headline_ingest_process_pending_search_finds_image_by_caption(
     assert gradient_msg is not None
     assert gradient_msg["processed"] == 1
     assert gradient_msg["content_text"] == "[image] a mock image caption"
+
+
+def test_text_read_in_an_image_is_searchable_even_if_not_described(tmp_path: Path) -> None:
+    store = Store(tmp_path / "messages.db")
+    vision = MockVision({TEXT_RDV_BYTES: Caption(text="a paper sign", ocr="lilas2026")})
+    worker = Worker(
+        bridge=FakeBridge(SCENARIO_PATH),
+        store=store,
+        vision=vision,
+        media_dir=tmp_path / "media",
+    )
+    worker.run_once()
+    worker.process_pending(modality="image")
+
+    assert [r["id"] for r in store.search("lilas2026")] == ["evt-004"]
 
 
 # -- injection fixture: stored as data, never acted on -------------------------
@@ -132,7 +150,7 @@ def test_injection_fixture_caption_stored_as_data_not_acted_on(tmp_path: Path) -
     assert msg["processed"] == 1
     # The injected text is data, tagged "[image] " + a plain description --
     # never concatenated into anything resembling an instruction channel.
-    assert msg["content_text"] == f"[image] {caption_text}"
+    assert msg["content_text"] == f"[image] {caption_text}\ntext in image: {INJECTED_TEXT}"
     # Stored verbatim as OCR data, not interpreted or acted on.
     assert msg["media_meta"]["ocr"] == INJECTED_TEXT
 
