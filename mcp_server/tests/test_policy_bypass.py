@@ -66,6 +66,12 @@ CAUGHT: list[tuple[str, str]] = [
     ("api_key_joined", "my apikey: abc"),
     ("code_is_colon_number", "the code is: 604417"),
     ("code_grouped_number", "code: 604 417"),
+    ("card_then_expiry_and_cvv_lines", "4970 1012 3456 7890\n1227\n123"),
+    ("card_then_phone_line", "card 4970 1012 3456 7890\n06 12 34 56 78"),
+    (
+        "iban_on_the_line_after_a_reference",
+        "ref ab12 see the attached paperwork\nFR76 3000 6000 0112 3456 7890 189",
+    ),
 ]
 
 STILL_MISSED: list[tuple[str, str, str]] = [

@@ -216,9 +216,15 @@ def contains_money_or_credentials(text: str) -> str | None:
     toward over-matching — a false positive costs one human approval, a
     false negative leaks money/credentials on auto-pilot.
     """
-    # Line breaks and runs of spaces become one space, so a number or a keyword
-    # spread over lines is still one. The rules below rely on it.
-    text = " ".join(normalize(text).split())
+    written = normalize(text)
+    # Also read it as one line, so a number or a keyword spread over lines or
+    # spaces is still one. As written comes first: joining alone would glue a
+    # card number to the expiry date or the phone number on the next line.
+    return _match_content(written) or _match_content(" ".join(written.split()))
+
+
+def _match_content(text: str) -> str | None:
+    """The content rules, on one reading of the normalised text."""
     if _looks_like_iban(text):
         return "IBAN-shaped account number"
     if _CARD_RE.search(_DIGIT_SEPARATOR_RE.sub("", text)):
