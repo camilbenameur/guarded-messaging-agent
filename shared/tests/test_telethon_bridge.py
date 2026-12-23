@@ -199,6 +199,19 @@ def test_per_chat_limit_never_skips_a_chats_tail():
     assert seen == [f"b{i}" for i in range(1, 11)] + ["q"]
 
 
+def test_backfill_returns_everything_it_listed_in_one_poll():
+    """Events cut from a batch would be listed again by every following poll."""
+    chats = [
+        FakeChat(c, [FakeMessage(i, T0 + i, f"{c}-{i}") for i in range(1, 201)])
+        for c in (1, 2, 3)
+    ]
+    client = FakeTelegramClient(chats)
+    bridge, _ = make_bridge(client, per_chat_limit=1000)
+    events = bridge.poll(None)
+    assert len(events) == 600
+    assert bridge.poll(events[-1].id) == []
+
+
 def test_bad_cursor_raises():
     bridge, _ = make_bridge(FakeTelegramClient([]))
     with pytest.raises(UnknownCursorError):
