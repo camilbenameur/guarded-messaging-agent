@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import base64
 import io
+import logging
 import os
 from pathlib import Path
 
@@ -193,6 +194,35 @@ def test_max_caption_images_cap_leaves_remaining_rows_pending(tmp_path: Path) ->
     )
     assert worker2.process_pending(modality="image") == 1
     assert store.get_message("evt-012")["processed"] == 1
+
+
+def test_capped_images_are_left_out_of_the_query_and_logged_once_per_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    store = Store(tmp_path / "messages.db")
+    worker = Worker(
+        bridge=FakeBridge(SCENARIO_PATH),
+        store=store,
+        vision=MockVision(),
+        media_dir=tmp_path / "media",
+        max_caption_images=0,
+    )
+    worker.run_once()
+    listed: list[str] = []
+    list_pending = store.list_pending
+
+    def spy(modality: str | None = None) -> list[dict]:
+        rows = list_pending(modality=modality)
+        listed.extend(row["modality"] for row in rows)
+        return rows
+
+    monkeypatch.setattr(store, "list_pending", spy)
+    with caplog.at_level(logging.INFO, logger="ingest.worker"):
+        worker.process_pending()
+        worker.process_pending()
+
+    assert set(listed) == {"audio"}
+    assert [r.message for r in caplog.records] == ["vision.max_caption_images_reached"] * 2
 
 
 def test_max_caption_images_defaults_from_env_when_not_passed_explicitly(
