@@ -32,6 +32,10 @@ Design points
   `tg.<unix ts>.<chat id>.<message id>`. `poll(after)` returns events whose
   `(ts, chat, message id)` is strictly greater than the cursor's, oldest first.
   A malformed cursor raises `UnknownCursorError`.
+- **One cursor for all chats.** Chats are read one after the other, so a poll
+  only returns messages dated before its own start minus `CLOCK_SKEW_SECONDS`:
+  one that lands in a chat already read stays ahead of the cursor. It can still
+  be missed if the local clock is further ahead of Telegram's than that.
 - **First run does not backfill the whole account.** With no cursor it looks back
   `backfill_days` (default 7) and at most `per_chat_limit` messages per chat.
 
@@ -76,6 +80,7 @@ DEFAULT_PER_CHAT_LIMIT = 200
 DEFAULT_MAX_MEDIA_BYTES = 25 * 1024 * 1024
 DEFAULT_MAX_FLOOD_WAIT = 900.0
 DEFAULT_MAX_FLOOD_RETRIES = 3
+CLOCK_SKEW_SECONDS = 5
 
 Key = tuple[int, str, int]  # (ts, chat_id, message_id)
 
@@ -379,6 +384,8 @@ class TelethonBridge:
     async def _poll(self, client: Any, cursor: Key | None) -> list[BridgeEvent]:
         since = cursor[0] if cursor else int(self._clock() - self.backfill_days * 86400)
         offset = datetime.fromtimestamp(since - 1, UTC)  # exclusive bound, keep same-second msgs
+        # Taken before any chat is read: see "One cursor for all chats" above.
+        until = int(self._clock()) - CLOCK_SKEW_SECONDS
 
         async def list_dialogs() -> list[Any]:
             return [d async for d in client.iter_dialogs()]
@@ -410,7 +417,7 @@ class TelethonBridge:
             for msg in msgs:
                 key: Key = (_msg_ts(msg), chat_id, int(msg.id))
                 last_seen = key
-                if cursor is not None and key <= cursor:
+                if key[0] >= until or (cursor is not None and key <= cursor):
                     continue
                 ev = message_to_event(msg, chat_id, is_group=is_group)
                 if ev is not None:
