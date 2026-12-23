@@ -18,6 +18,10 @@ Design points
   A send waits at most `send_wait` seconds for it and then raises `BridgeBusy`:
   the holder may be sleeping on a flood wait, and the send gate decided on the
   policy of the moment.
+- **Time limits per request.** `connect` and each request give up after
+  `request_timeout` seconds (`download_timeout` for a media download) with
+  `TimeoutError`, and the client is disconnected. No limit covers a whole
+  operation, which may legitimately sleep on flood waits.
 - **Read-only except `send_text`.** Only these Telethon calls are ever made:
   `connect`, `is_user_authorized`, `disconnect`, `iter_dialogs`, `iter_messages`,
   `get_messages`, `get_input_entity`, `download_media`, `send_message`. Nothing
@@ -59,7 +63,7 @@ import logging
 import re
 import threading
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
@@ -86,6 +90,8 @@ DEFAULT_MAX_FLOOD_WAIT = 900.0
 DEFAULT_MAX_FLOOD_RETRIES = 3
 DEFAULT_SETTLE_SECONDS = 5
 DEFAULT_SEND_WAIT = 30.0
+DEFAULT_REQUEST_TIMEOUT = 60.0
+DEFAULT_DOWNLOAD_TIMEOUT = 600.0
 
 Key = tuple[int, str, int]  # (ts, chat_id, message_id)
 
@@ -250,6 +256,8 @@ class TelethonBridge:
         max_flood_retries: int = DEFAULT_MAX_FLOOD_RETRIES,
         settle_seconds: int = DEFAULT_SETTLE_SECONDS,
         send_wait: float = DEFAULT_SEND_WAIT,
+        request_timeout: float = DEFAULT_REQUEST_TIMEOUT,
+        download_timeout: float = DEFAULT_DOWNLOAD_TIMEOUT,
         include_channels: bool = False,
         include_service_chat: bool = False,
         keep_connected: bool = False,
@@ -274,6 +282,8 @@ class TelethonBridge:
         self.max_flood_retries = max_flood_retries
         self.settle_seconds = settle_seconds
         self.send_wait = send_wait
+        self.request_timeout = request_timeout
+        self.download_timeout = download_timeout
         self.include_channels = include_channels
         self.include_service_chat = include_service_chat
         self.keep_connected = keep_connected
@@ -337,10 +347,23 @@ class TelethonBridge:
         client.parse_mode = None  # send text verbatim, no markdown reinterpretation
         return client
 
+    async def _limit(self, request: Awaitable[Any], timeout: float | None = None) -> Any:
+        return await asyncio.wait_for(request, timeout or self.request_timeout)
+
+    async def _each(self, items: AsyncIterable[Any]) -> AsyncIterator[Any]:
+        """A Telethon iterator, with the time limit on each step (one request at most)."""
+        iterator = items.__aiter__()
+        while True:
+            try:
+                item = await self._limit(iterator.__anext__())
+            except StopAsyncIteration:
+                return
+            yield item
+
     async def _disconnect(self) -> None:
         if self._client is not None:
             client, self._client = self._client, None
-            await client.disconnect()
+            await self._limit(client.disconnect())
 
     def _acquire_lock(self, deadline: float | None = None) -> Any:
         if not (self._use_lock and fcntl is not None):
@@ -372,17 +395,26 @@ class TelethonBridge:
                         "Fix: run `python -m shared.telegram_login` once."
                     )
                 client = self._make_client()
-                await client.connect()
+                try:
+                    await self._limit(client.connect())
+                except BaseException:  # the transport may be open already
+                    with suppress(Exception):
+                        await self._limit(client.disconnect())
+                    raise
                 self._client = client
+            timed_out = False
             try:
-                if not await self._client.is_user_authorized():
+                if not await self._limit(self._client.is_user_authorized()):
                     raise BridgeAuthError(
                         "Telegram session is not authorized (expired or revoked). "
                         "Fix: run `python -m shared.telegram_login` again."
                     )
                 return await work(self._client)
+            except TimeoutError:
+                timed_out = True  # a held connection that went silent is dropped too
+                raise
             finally:
-                if not self.keep_connected:
+                if timed_out or not self.keep_connected:
                     try:
                         await self._disconnect()
                     except Exception as exc:  # must not replace the result or the error
@@ -454,7 +486,7 @@ class TelethonBridge:
         newest = int(self._clock()) - self.settle_seconds
 
         async def list_dialogs() -> list[Any]:
-            return [d async for d in client.iter_dialogs()]
+            return [d async for d in self._each(client.iter_dialogs())]
 
         dialogs = await self._retry(list_dialogs)
         collected: list[tuple[Key, BridgeEvent]] = []
@@ -484,7 +516,7 @@ class TelethonBridge:
                 messages = client.iter_messages(
                     entity, offset_date=offset, reverse=True, limit=None, wait_time=0
                 )
-                async for msg in messages:
+                async for msg in self._each(messages):
                     read += 1
                     key: Key = (_msg_ts(msg), chat_id, int(msg.id))
                     if cursor is None or key > cursor:
@@ -507,8 +539,8 @@ class TelethonBridge:
 
     async def _fetch_message(self, client: Any, chat_id: int, message_id: int) -> Any:
         async def get() -> Any:
-            entity = await client.get_input_entity(chat_id)
-            return await client.get_messages(entity, ids=message_id)
+            entity = await self._limit(client.get_input_entity(chat_id))
+            return await self._limit(client.get_messages(entity, ids=message_id))
 
         msg = await self._retry(get)
         if msg is None:
@@ -526,7 +558,9 @@ class TelethonBridge:
                 f"media {chat_id}.{message_id} is {size} bytes, "
                 f"over the {self.max_media_bytes} cap",
             )
-        data = await self._retry(lambda: client.download_media(msg, file=bytes))
+        data = await self._retry(
+            lambda: self._limit(client.download_media(msg, file=bytes), self.download_timeout)
+        )
         if data is None:
             raise BridgeMediaUnavailable(
                 "no media", f"message {chat_id}.{message_id} has no downloadable media"
@@ -538,9 +572,9 @@ class TelethonBridge:
     ) -> str:
         async def send() -> Any:
             requested.clear()  # a flood-wait retry starts over
-            entity = await client.get_input_entity(chat_id)
+            entity = await self._limit(client.get_input_entity(chat_id))
             requested.set()
-            return await client.send_message(entity, text, link_preview=False)
+            return await self._limit(client.send_message(entity, text, link_preview=False))
 
         sent = await self._retry(send)  # a flood-wait means "not sent", so retrying is safe
         return make_event_id(_msg_ts(sent), str(chat_id), int(sent.id))

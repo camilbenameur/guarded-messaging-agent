@@ -440,3 +440,67 @@ def test_a_chat_holding_only_service_messages_does_not_hold_back_the_others():
     quiet = FakeChat(2, [FakeMessage(1, T0 + 100, "q")])
     bridge, _ = make_bridge(FakeTelegramClient([noisy, quiet]), per_chat_limit=4)
     assert _drain(bridge) == ["q"]
+
+
+def test_a_connection_that_fails_half_way_is_closed():
+    class FailsAfterTransport(FakeTelegramClient):
+        async def connect(self) -> None:
+            await super().connect()
+            raise ConnectionError("first request failed")
+
+    client = FailsAfterTransport(scenario_chats())
+    bridge, _ = make_bridge(client)
+    with pytest.raises(ConnectionError):
+        bridge.poll(None)
+    assert not client.connected
+
+
+@pytest.mark.parametrize("silent", ["connect", "is_user_authorized", "iter_dialogs"])
+def test_a_silent_peer_is_given_up_and_disconnected(silent):
+    import asyncio
+
+    client = FakeTelegramClient(scenario_chats())
+
+    async def hang(*args, **kwargs):
+        await asyncio.sleep(30)
+
+    async def hang_dialogs():
+        await asyncio.sleep(30)
+        yield
+
+    if silent == "connect":
+        connect = client.connect
+
+        async def connect_then_hang() -> None:
+            await connect()
+            await hang()
+
+        client.connect = connect_then_hang
+    else:
+        setattr(client, silent, hang_dialogs if silent == "iter_dialogs" else hang)
+    bridge, _ = make_bridge(client, request_timeout=0.05, keep_connected=True)
+
+    with pytest.raises(TimeoutError):
+        bridge.poll(None)
+    assert not client.connected
+
+
+def test_the_time_limit_does_not_cut_a_flood_wait_short():
+    import asyncio
+
+    class SlowSleep(Sleeps):
+        async def __call__(self, seconds: float) -> None:
+            await asyncio.sleep(0.2)
+            await super().__call__(seconds)
+
+    client = FakeTelegramClient(scenario_chats(), flood={"iter_dialogs": [1]})
+    bridge = TelethonBridge(
+        1,
+        "h",
+        "x",
+        client_factory=lambda: client,
+        sleep=SlowSleep(),
+        clock=lambda: NOW,
+        request_timeout=0.1,
+    )
+    assert len(bridge.poll(None)) == 5
