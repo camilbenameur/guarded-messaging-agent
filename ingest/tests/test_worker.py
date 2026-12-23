@@ -443,3 +443,25 @@ def test_reprocess_resets_processed_flag_for_modality(
     updated = worker.process_pending()
     assert updated == audio_count
     assert store.get_message("evt-002")["processed"] == 1
+
+
+def test_one_failing_caption_does_not_block_the_other_rows(
+    bridge: FakeBridge, store: Store, media_dir: Path
+) -> None:
+    class FailsOnce(_FakeVision):
+        calls = 0
+
+        def caption(self, image_bytes: bytes, context: str) -> Caption:
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("rejected image")
+            return super().caption(image_bytes, context)
+
+    worker = _worker(bridge, store, media_dir, stt=_FakeStt(), vision=FailsOnce())
+    worker.run_once()
+    derived = [e for e in bridge.events if e.modality in ("audio", "image")]
+
+    assert worker.process_pending() == len(derived) - 1
+    left = store.list_pending()
+    assert [row["modality"] for row in left] == ["image"]
+    assert worker.process_pending() == 1  # the failed row is retried on the next pass
