@@ -21,9 +21,11 @@ configured for a modality, matching pending rows are simply left
 from __future__ import annotations
 
 import io
+import itertools
 import logging
 import os
 import time
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -42,6 +44,11 @@ DEFAULT_CURSOR_KEY = "default"
 #: image rows pending instead of calling the vision hook. `None` = no cap.
 #: See `Worker.__init__`'s `max_caption_images` param and `_process_image_row`.
 _ENV_MAX_CAPTION_IMAGES = "MAX_CAPTION_IMAGES"
+
+#: After this many failures in a row for one modality, `process_pending()` leaves
+#: the rest of that modality to the next call: a bad key or an outage must not
+#: cost one call per pending row while ingestion waits.
+_MAX_FAILURES_IN_A_ROW = 3
 
 
 def _default_max_caption_images() -> int | None:
@@ -129,6 +136,8 @@ class Worker:
             max_caption_images if max_caption_images is not None else _default_max_caption_images()
         )
         self._captioned_count = 0
+        self._failed_at: dict[str, int] = {}  # row id -> order of its last failure
+        self._failure_order = itertools.count()
         self.cursor_key = cursor_key
 
     # -- ingest loop ----------------------------------------------------------
@@ -252,24 +261,37 @@ class Worker:
         `process_pending()` call (this instance once the cap is raised, or a
         fresh instance/process) without re-captioning already-processed rows.
 
-        A row whose hook raises is logged, left pending and retried on the next
-        call.
+        A row whose hook raises is logged and left pending. It is retried on a
+        later call, after the rows that have not failed, and
+        `_MAX_FAILURES_IN_A_ROW` failures in a row end the pass for that
+        modality.
 
         Returns the number of rows updated.
         """
         updated = 0
-        for row in self.store.list_pending(modality=modality):
+        rows = self.store.list_pending(modality=modality)
+        # Never failed first (oldest first), then the least recently failed, so
+        # rows that always fail cannot keep the others from their turn.
+        rows.sort(key=lambda row: self._failed_at.get(row["id"], -1))
+        failures: Counter[str] = Counter()
+        for row in rows:
             if not row.get("media_path"):
                 continue  # no bytes to derive from (`reprocess` resets these rows too)
+            if failures[row["modality"]] >= _MAX_FAILURES_IN_A_ROW:
+                continue
             try:
                 if row["modality"] == "audio" and self.stt is not None:
                     self._process_audio_row(row)
                     updated += 1
+                    failures[row["modality"]] = 0
                 elif row["modality"] == "image" and self.vision is not None:
                     if self._process_image_row(row):
                         updated += 1
+                        failures[row["modality"]] = 0
                 # else: no hook configured for this row's modality — stays pending.
             except Exception:  # this row stays pending; it must not hold back the others
+                failures[row["modality"]] += 1
+                self._failed_at[row["id"]] = next(self._failure_order)
                 logger.exception("worker.derivation_failed", extra={"row_id": row["id"]})
         return updated
 

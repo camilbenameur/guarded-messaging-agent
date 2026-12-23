@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 from shared.fake_bridge import FakeBridge
-from shared.store import Store
+from shared.store import Message, Store
 
 from ingest.worker import Caption, Transcript, Worker
 
@@ -465,3 +465,37 @@ def test_one_failing_caption_does_not_block_the_other_rows(
     left = store.list_pending()
     assert [row["modality"] for row in left] == ["image"]
     assert worker.process_pending() == 1  # the failed row is retried on the next pass
+
+
+def test_a_hook_that_always_fails_costs_a_few_calls_per_pass(
+    bridge: FakeBridge, store: Store, media_dir: Path
+) -> None:
+    class AlwaysFails(_FakeVision):
+        seen: list[bytes] = []
+
+        def caption(self, image_bytes: bytes, context: str) -> Caption:
+            self.seen.append(image_bytes)
+            raise RuntimeError("no credit")
+
+    for n in range(5):
+        path = media_dir / f"img-{n}"
+        path.write_bytes(str(n).encode())
+        store.upsert_message(
+            Message(
+                id=f"img-{n}",
+                chat_id="chat-1",
+                sender_id="peer",
+                ts=n,
+                direction="in",
+                modality="image",
+                content_text="[image]",
+                media_path=str(path),
+            )
+        )
+    vision = AlwaysFails()
+    worker = _worker(bridge, store, media_dir, vision=vision)
+
+    worker.process_pending()
+    assert vision.seen == [b"0", b"1", b"2"]
+    worker.process_pending()  # the untried rows go first, then the oldest failure
+    assert vision.seen[3:] == [b"3", b"4", b"0"]
