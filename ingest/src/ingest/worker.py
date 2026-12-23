@@ -6,7 +6,11 @@ Routing per modality:
 - `audio`/`image` -> `content_text` = a placeholder (`"[voice note]"` /
                      `"[image]"`); media bytes are downloaded through the
                      bridge and saved to `<media_dir>/<event.id>`;
-                     `processed = 0` until a derivation pass runs.
+                     `processed = 0` until a derivation pass runs. If the
+                     bridge says the file can never be downloaded
+                     (`MediaUnavailable`, e.g. over the size cap), the row is
+                     `"[voice note: not downloaded]"` / `"[image: not
+                     downloaded]"`, `processed = 1`, with no media file.
 - `doc`/`video`   -> `content_text = "[attachment: <name>]"`, `processed = 1`
                      immediately (no derivation needed).
 
@@ -28,7 +32,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
-from shared.bridge import Bridge, BridgeEvent
+from shared.bridge import Bridge, BridgeEvent, MediaUnavailable
 from shared.store import Message, Modality, Store
 
 logger = logging.getLogger(__name__)
@@ -178,7 +182,20 @@ class Worker:
                 )
             )
         elif event.modality in _DERIVED_MODALITIES:
-            media_path = self._download_media(event)
+            content_text = _PLACEHOLDER_TEXT[event.modality]
+            processed = 0
+            try:
+                media_path = self._download_media(event)
+            except MediaUnavailable as exc:
+                # Retrying cannot help, and raising would hold the cursor on
+                # this batch for ever: keep the message, without its file.
+                logger.warning(
+                    "worker.media_unavailable",
+                    extra={"row_id": event.id, "error": str(exc)},
+                )
+                content_text = f"{content_text[:-1]}: not downloaded]"
+                media_path = None
+                processed = 1
             self.store.upsert_message(
                 Message(
                     id=event.id,
@@ -187,10 +204,10 @@ class Worker:
                     ts=event.ts,
                     direction=event.direction,
                     modality=event.modality,
-                    content_text=_PLACEHOLDER_TEXT[event.modality],
+                    content_text=content_text,
                     media_path=str(media_path) if media_path is not None else None,
                     media_meta=media_meta,
-                    processed=0,
+                    processed=processed,
                 )
             )
         elif event.modality in _ATTACHMENT_MODALITIES:

@@ -38,6 +38,15 @@ class BridgeEvent:
     is_group: bool | None = None
 
 
+class MediaUnavailable(RuntimeError):
+    """`download_media` will never deliver this message's file (over the size cap,
+    or nothing downloadable). Permanent, and about that one message only: the
+    ingest worker records the message without its file and moves on. Transport
+    failures (rate limit, session, network) must not use this type, so that they
+    keep the cursor where it is and the batch is retried.
+    """
+
+
 class Bridge(Protocol):
     """The interface the ingestion worker (and gated send path) code against.
 

@@ -14,6 +14,7 @@ import sqlite3
 from pathlib import Path
 
 import pytest
+from shared.bridge import MediaUnavailable
 from shared.fake_bridge import FakeBridge
 from shared.store import Store
 
@@ -314,6 +315,47 @@ def test_ingest_event_is_idempotent_for_duplicate_event_id(
 
     rows = store.list_messages(event.chat_id, limit=50)
     assert len([m for m in rows if m["id"] == event.id]) == 1
+
+
+class _NoFileBridge(FakeBridge):
+    """Every download fails with `error`; polling is the ordinary replay."""
+
+    def __init__(self, scenario_path: Path, error: Exception) -> None:
+        super().__init__(scenario_path)
+        self.error = error
+
+    def download_media(self, media_ref: str) -> bytes:
+        raise self.error
+
+
+def test_undownloadable_media_does_not_hold_the_cursor(store: Store, media_dir: Path) -> None:
+    bridge = _NoFileBridge(SCENARIO_PATH, MediaUnavailable("over the cap"))
+    worker = _worker(bridge, store, media_dir, stt=_FakeStt(), vision=_FakeVision())
+
+    assert worker.run_once() == len(bridge.events)
+    assert worker.process_pending() == 0
+
+    assert store.get_cursor(worker.cursor_key) == bridge.events[-1].id
+    assert all(store.get_message(e.id) is not None for e in bridge.events)
+    audio = store.get_message("evt-002")
+    assert audio["content_text"] == "[voice note: not downloaded]"
+    assert audio["processed"] == 1 and audio["media_path"] is None
+    assert store.get_message("evt-004")["content_text"] == "[image: not downloaded]"
+
+    # Nothing to derive from, so a backfill leaves the row alone.
+    assert worker.reprocess("audio") == 0
+    assert worker.process_pending() == 0
+
+
+def test_transport_error_on_download_still_holds_the_cursor(
+    store: Store, media_dir: Path
+) -> None:
+    bridge = _NoFileBridge(SCENARIO_PATH, ConnectionError("network down"))
+    worker = _worker(bridge, store, media_dir)
+
+    with pytest.raises(ConnectionError):
+        worker.run_once()
+    assert store.get_cursor(worker.cursor_key) is None
 
 
 # -- run_forever ----------------------------------------------------------------

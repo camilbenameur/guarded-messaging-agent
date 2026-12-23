@@ -333,10 +333,15 @@ class Store:
         """Reset every row of `modality` back to `processed = 0` — backs the
         ingestion worker's `--reprocess` backfill: recompute derived
         text for a modality after a prompt/model change. Returns the number
-        of rows touched.
+        of rows touched. Rows stored without a media file (never downloaded)
+        have nothing to derive from and are left alone.
         """
         with self._cursor() as cur:
-            cur.execute("UPDATE messages SET processed = 0 WHERE modality = ?", (modality,))
+            cur.execute(
+                "UPDATE messages SET processed = 0 "
+                "WHERE modality = ? AND media_path IS NOT NULL",
+                (modality,),
+            )
             return cur.rowcount
 
     def get_message(self, message_id: str) -> dict[str, Any] | None:

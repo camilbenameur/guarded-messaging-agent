@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from shared.bridge import BridgeEvent
+from shared.bridge import BridgeEvent, MediaUnavailable
 from shared.fake_bridge import UnknownCursorError
 from shared.fake_telethon import FakeChat, FakeMessage, FakeTelegramClient, file_info
 from shared.telethon_bridge import (
@@ -235,7 +235,7 @@ def test_download_media_returns_bytes_and_enforces_cap():
     client = FakeTelegramClient([FakeChat(42, [voice, huge])])
     bridge, _ = make_bridge(client, max_media_bytes=1000)
     assert bridge.download_media("42.2") == b"OggS!"
-    with pytest.raises(Exception, match="cap"):
+    with pytest.raises(MediaUnavailable, match="cap"):
         bridge.download_media("42.3")
     with pytest.raises(ValueError):
         bridge.download_media("../etc/passwd")
