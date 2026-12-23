@@ -13,7 +13,8 @@ services:
       # so the STT model isn't re-downloaded on every container start.
       - ./data/models:/models
       # Telethon session (full access to the account). Read-write: Telethon
-      # updates it. Create it first with `python -m shared.telegram_login`.
+      # updates it. Create it first with
+      # `docker compose run --rm ingest python -m shared.telegram_login`.
       - ./data/telegram:/telegram
     environment:
       TELEGRAM_SESSION_PATH: /telegram/gma.session

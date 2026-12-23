@@ -255,8 +255,12 @@ Optional. Everything above works without it. This reads **your own account's** c
    ```
 3. Log in once, interactively, in your own terminal (it asks for your phone number, the code Telegram sends to your other device, and your 2FA password if you have one, and writes `./data/telegram/gma.session`, mode 600):
    ```bash
+   docker compose run --rm ingest python -m shared.telegram_login   # offline check afterwards: add --status
+   ```
+   This runs inside the `ingest` image, which has Telethon and reads `.env`. On Linux, Docker creates `./data` as root, so a login from the host cannot write there. Without Docker (running `python -m ingest` yourself), log in on the host:
+   ```bash
    pip install -e ./shared[telegram]
-   python -m shared.telegram_login            # offline check afterwards: --status
+   python -m shared.telegram_login
    ```
    If the code never arrives, see [Limits](#limits) (QR login).
 4. If you ran the stack with the default fake bridge first, its synthetic chats are still in the store. Before starting on Telegram, run `docker compose down` and delete `./data/store` and `./data/media` (on Linux Docker created them as root: `sudo rm -rf data/store data/media`).

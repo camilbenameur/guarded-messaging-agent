@@ -1,6 +1,8 @@
 import os
 import stat
 
+import pytest
+
 from shared import telegram_login
 
 
@@ -50,3 +52,23 @@ def test_status_is_offline_and_missing_credentials_error(tmp_path, monkeypatch):
     monkeypatch.setenv("TELEGRAM_API_HASH", "h")
     monkeypatch.setenv("TELEGRAM_SESSION_PATH", str(tmp_path / "x"))
     assert telegram_login.main(["--status"]) == 1
+
+
+@pytest.mark.parametrize(
+    ("argv", "denied"), [([], "os.chmod"), (["--status"], "pathlib.Path.exists")]
+)
+def test_a_directory_owned_by_someone_else_is_an_error_line(
+    tmp_path, monkeypatch, capsys, argv, denied
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TELEGRAM_API_ID", "1")
+    monkeypatch.setenv("TELEGRAM_API_HASH", "h")
+    monkeypatch.setenv("TELEGRAM_SESSION_PATH", str(tmp_path / "d" / "gma.session"))
+
+    def refuse(*args, **kwargs):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(denied, refuse)
+    assert telegram_login.main(argv, client_factory=LoginClient) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("error: ") and "Fix: " in err and "docker compose run" in err

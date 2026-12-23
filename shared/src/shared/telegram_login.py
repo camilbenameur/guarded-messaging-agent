@@ -41,6 +41,16 @@ def session_file(session_path: str) -> Path:
     return p if p.suffix == ".session" else p.with_name(p.name + ".session")
 
 
+def _no_permission(target: Path) -> int:
+    print(
+        f"error: no permission on {target.parent}. Fix: Docker creates ./data as root, so log in "
+        "inside the container with `docker compose run --rm ingest python -m "
+        "shared.telegram_login`, or set TELEGRAM_SESSION_PATH to a directory you own.",
+        file=sys.stderr,
+    )
+    return 2
+
+
 def main(
     argv: list[str] | None = None,
     *,
@@ -65,14 +75,21 @@ def main(
     target = session_file(session_path)
 
     if args.status:
-        print(f"session file {target}: {'present' if target.exists() else 'missing'}")
-        return 0 if target.exists() else 1
+        try:
+            present = target.exists()
+        except PermissionError:
+            return _no_permission(target)
+        print(f"session file {target}: {'present' if present else 'missing'}")
+        return 0 if present else 1
 
     if client_factory is None and not sys.stdin.isatty():
         print("error: run this in an interactive terminal.", file=sys.stderr)
         return 2
-    target.parent.mkdir(parents=True, exist_ok=True)
-    os.chmod(target.parent, 0o700)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(target.parent, 0o700)
+    except PermissionError:
+        return _no_permission(target)
 
     if client_factory is None:
         from telethon import TelegramClient
