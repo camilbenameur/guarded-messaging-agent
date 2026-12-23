@@ -15,7 +15,9 @@ from pathlib import Path
 
 import pytest
 from shared.fake_bridge import FakeBridge
+from shared.fake_telethon import FakeChat, FakeMessage, FakeTelegramClient, file_info
 from shared.store import Store
+from shared.telethon_bridge import TelethonBridge
 
 from ingest.worker import Caption, Transcript, Worker
 
@@ -443,3 +445,31 @@ def test_reprocess_resets_processed_flag_for_modality(
     updated = worker.process_pending()
     assert updated == audio_count
     assert store.get_message("evt-002")["processed"] == 1
+
+
+def test_an_over_cap_voice_note_does_not_stop_ingestion(store: Store, media_dir: Path) -> None:
+    now = 1_800_000_000
+    note = FakeMessage(2, now - 20, voice=object(), file=file_info(size=10**9), payload=b"x")
+    chats = [
+        FakeChat(42, [FakeMessage(1, now - 30, "before"), note]),
+        FakeChat(43, [FakeMessage(1, now - 10, "after")]),
+    ]
+    client = FakeTelegramClient(chats)
+    bridge = TelethonBridge(
+        1,
+        "hash",
+        "unused.session",
+        client_factory=lambda: client,
+        clock=lambda: now,
+        max_media_bytes=1000,
+    )
+    worker = Worker(bridge, store, media_dir=media_dir, stt=_FakeStt())
+
+    assert worker.run_once() == 3
+    assert worker.run_once() == 0  # the cursor moved past the note
+    row = store.list_messages("42", limit=10)[0]
+    assert (row["content_text"], row["processed"]) == ("[voice note: unavailable]", 1)
+
+    worker.reprocess("audio")  # no media on disk: nothing to recompute, and no error
+    assert worker.process_pending() == 0
+    assert store.get_message(row["id"])["content_text"] == "[voice note: unavailable]"

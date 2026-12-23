@@ -30,6 +30,7 @@ from typing import Any, Protocol
 
 from shared.bridge import Bridge, BridgeEvent
 from shared.store import Message, Modality, Store
+from shared.telethon_bridge import BridgeMediaUnavailable
 
 logger = logging.getLogger(__name__)
 
@@ -178,7 +179,21 @@ class Worker:
                 )
             )
         elif event.modality in _DERIVED_MODALITIES:
-            media_path = self._download_media(event)
+            media_path = None
+            content_text = _PLACEHOLDER_TEXT[event.modality]
+            processed = 0
+            try:
+                media_path = self._download_media(event)
+            except BridgeMediaUnavailable as exc:
+                # Permanent for this one message: record it and move on, or every
+                # later poll would fail on it. Any other error (flood wait,
+                # network) propagates, so the cursor stays put.
+                logger.warning(
+                    "worker.media_unavailable", extra={"row_id": event.id, "error": str(exc)}
+                )
+                content_text = f"{content_text[:-1]}: unavailable]"
+                media_meta = {**event.media_meta, "unavailable": str(exc)}
+                processed = 1
             self.store.upsert_message(
                 Message(
                     id=event.id,
@@ -187,10 +202,10 @@ class Worker:
                     ts=event.ts,
                     direction=event.direction,
                     modality=event.modality,
-                    content_text=_PLACEHOLDER_TEXT[event.modality],
+                    content_text=content_text,
                     media_path=str(media_path) if media_path is not None else None,
                     media_meta=media_meta,
-                    processed=0,
+                    processed=processed,
                 )
             )
         elif event.modality in _ATTACHMENT_MODALITIES:
@@ -247,6 +262,10 @@ class Worker:
         """
         updated = 0
         for row in self.store.list_pending(modality=modality):
+            if (row.get("media_meta") or {}).get("unavailable"):
+                # Only after `reprocess()`: there is no media to derive from.
+                self.store.finish_processing(row["id"], row["content_text"])
+                continue
             if row["modality"] == "audio" and self.stt is not None:
                 self._process_audio_row(row)
                 updated += 1
