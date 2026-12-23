@@ -28,6 +28,7 @@ import io
 import logging
 import os
 import time
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -65,6 +66,12 @@ _PLACEHOLDER_TEXT: dict[str, str] = {
 }
 _DERIVED_MODALITIES = frozenset(_PLACEHOLDER_TEXT)  # {"audio", "image"}
 _ATTACHMENT_MODALITIES = frozenset({"doc", "video"})
+
+#: HTTP statuses that reject one request: the next row may well succeed.
+_ROW_ERROR_STATUSES = frozenset({400, 413, 422})
+#: Other failures in a row (outage, rate limit, refused key) before a
+#: derivation pass leaves the rest of that modality to the next one.
+_MAX_FAILURES_IN_A_ROW = 3
 
 
 @dataclass(frozen=True)
@@ -237,7 +244,11 @@ class Worker:
         backfill.
 
         A row whose derivation raises is logged and left pending (retried by
-        the next call); it does not stop the rows after it.
+        the next call); it does not stop the rows after it. Failures that do
+        not blame the row itself (see `_is_row_error`) are counted: after
+        `_MAX_FAILURES_IN_A_ROW` of them in a row, the rest of that modality
+        waits for the next call, so an outage does not cost one doomed request
+        per pending row.
 
         Idempotent: rows already `processed = 1` are never revisited, so a
         second call finds nothing left to do. With no hook configured for a
@@ -255,7 +266,11 @@ class Worker:
         Returns the number of rows updated.
         """
         updated = 0
+        failures: Counter[str] = Counter()  # per modality, consecutive
         for row in self.store.list_pending(modality=modality):
+            kind = row["modality"]
+            if failures[kind] >= _MAX_FAILURES_IN_A_ROW:
+                continue
             try:
                 if row["modality"] == "audio" and self.stt is not None:
                     self._process_audio_row(row)
@@ -264,8 +279,12 @@ class Worker:
                     if self._process_image_row(row):
                         updated += 1
                 # else: no hook configured for this row's modality — stays pending.
-            except Exception:
+            except Exception as exc:
                 logger.exception("worker.derivation_failed", extra={"row_id": row["id"]})
+                if not _is_row_error(exc):
+                    failures[kind] += 1
+            else:
+                failures[kind] = 0
         return updated
 
     def reprocess(self, modality: Modality) -> int:
@@ -336,6 +355,15 @@ class Worker:
         if not media_path:
             raise ValueError(f"message {row['id']!r} is pending but has no media_path")
         return Path(media_path).read_bytes()
+
+
+def _is_row_error(exc: Exception) -> bool:
+    """Whether `exc` blames the row being derived (unreadable media, a rejected
+    request) rather than the service behind the hook.
+    """
+    return isinstance(exc, (FileNotFoundError, ValueError)) or (
+        getattr(exc, "status_code", None) in _ROW_ERROR_STATUSES
+    )
 
 
 def _with_caption(content_text: str, media_meta: dict[str, Any] | None) -> str:

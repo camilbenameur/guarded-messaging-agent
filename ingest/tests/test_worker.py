@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 from shared.fake_bridge import FakeBridge
-from shared.store import Store
+from shared.store import Message, Store
 
 from ingest.worker import Caption, Transcript, Worker
 
@@ -461,6 +461,45 @@ def test_a_row_that_always_fails_does_not_block_the_rows_after_it(
     assert updated == sum(1 for e in bridge.events if e.modality == "audio")
     assert store.get_message("evt-004")["processed"] == 0
     assert store.get_message("evt-005")["processed"] == 1  # the voice note queued behind it
+
+
+class _ApiError(Exception):
+    def __init__(self, status_code: int | None) -> None:
+        super().__init__(f"status {status_code}")
+        self.status_code = status_code
+
+
+@pytest.mark.parametrize(("status", "calls"), [(None, 3), (401, 3), (529, 3), (400, 5)])
+def test_an_outage_stops_a_pass_early_but_rejected_rows_are_all_tried(
+    bridge: FakeBridge, store: Store, media_dir: Path, status: int | None, calls: int
+) -> None:
+    class _FailingVision:
+        calls = 0
+
+        def caption(self, image_bytes: bytes, context: str) -> Caption:
+            self.calls += 1
+            raise _ApiError(status)
+
+    blob = media_dir.parent / "blob"
+    blob.write_bytes(b"not really media")
+    for i, modality in enumerate(["image"] * 5 + ["audio"]):
+        store.upsert_message(
+            Message(
+                id=f"p{i}",
+                chat_id="chat_alice",
+                sender_id="alice",
+                ts=1751871600 + i,
+                direction="in",
+                modality=modality,
+                content_text="[pending]",
+                media_path=str(blob),
+            )
+        )
+    vision = _FailingVision()
+    worker = _worker(bridge, store, media_dir, stt=_FakeStt(), vision=vision)
+
+    assert worker.process_pending() == 1  # the voice note behind the images
+    assert vision.calls == calls
 
 
 # -- reprocess / backfill --------------------------------------------------------
