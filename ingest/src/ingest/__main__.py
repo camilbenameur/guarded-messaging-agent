@@ -14,10 +14,13 @@ import os
 import sys
 import time
 
-from shared.bridge_factory import BridgeConfigError, build_bridge
+from shared.bridge import Bridge
+from shared.bridge_factory import BridgeConfigError, bridge_kind, build_bridge
+from shared.fake_bridge import UnknownCursorError
 from shared.store import DEFAULT_DB_PATH, Store
+from shared.telethon_bridge import parse_event_id
 
-from ingest.worker import Worker
+from ingest.worker import DEFAULT_CURSOR_KEY, Worker
 
 logger = logging.getLogger("ingest")
 
@@ -45,6 +48,25 @@ def run(worker: Worker, interval: float, *, sleep=time.sleep, max_loops: int | N
         sleep(delay)
 
 
+def cursor_key_for(store: Store, bridge: Bridge, kind: str) -> str:
+    """One cursor per bridge kind: an event id from the fake bridge means nothing
+    to Telegram, and the other way round. A store written before this has a single
+    `default` cursor, taken over once if this kind of bridge can read it.
+    """
+    old = store.get_cursor(DEFAULT_CURSOR_KEY)
+    if old is not None and store.get_cursor(kind) is None:
+        try:
+            if kind == "telegram":
+                parse_event_id(old)  # polling would go to the network
+            else:
+                bridge.poll(old)
+        except UnknownCursorError:
+            logger.info("ingest.cursor_from_another_bridge ignored=%s", old)
+        else:
+            store.set_cursor(kind, old)
+    return kind
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
@@ -70,6 +92,7 @@ def main() -> int:
         stt=WhisperSTT(),
         vision=vision,
         media_dir=os.environ.get("MEDIA_DIR", "/media"),
+        cursor_key=cursor_key_for(store, bridge, bridge_kind(os.environ)),
     )
     run(worker, float(os.environ.get("INGEST_INTERVAL", "30")))
     return 0
