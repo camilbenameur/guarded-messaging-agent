@@ -124,6 +124,32 @@ def test_kill_switch_refuses_a_release(
     assert bridge.outbox == []
 
 
+# -- host run ---------------------------------------------------------------------
+
+
+def test_store_path_comes_from_dotenv_in_the_current_directory(
+    store: Store, bridge: FakeBridge, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    _queue(store)
+    (tmp_path / ".env").write_text(f"STORE_DB_PATH={store.db_path}\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("STORE_DB_PATH")  # the fixture's value is restored afterwards
+    assert main(["--list"]) == 0
+    assert "see you at noon" in capsys.readouterr().out
+
+
+def test_a_store_you_cannot_open_names_the_variable(
+    store: Store, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    def refuse(path: str) -> None:
+        raise PermissionError(13, "Permission denied", "/store")
+
+    monkeypatch.setattr(approve, "Store", refuse)
+    assert main(["--list"]) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("error: ") and "Fix: " in err and "STORE_DB_PATH" in err
+
+
 # -- confirmation -----------------------------------------------------------------
 
 
