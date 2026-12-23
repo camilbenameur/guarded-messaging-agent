@@ -36,7 +36,8 @@ stored on the chat row (`shared.store.Store.get_policy`/`set_policy`):
   any condition (auto-send only if every policy condition holds, otherwise
   the approval queue).
 - ``deny`` — hard refusal, reserved for fail-closed situations (an
-  unrecognized/malformed policy). The global kill switch also denies, but at
+  unrecognized/malformed policy; in auto mode that includes any unknown key or
+  wrongly typed value). The global kill switch also denies, but at
   the gate level (`mcp_server.gate`), before evaluation.
 
 Everything here is pure and deterministic: the clock, rate-limit counters,
@@ -224,6 +225,51 @@ def contains_money_or_credentials(text: str) -> str | None:
     return None
 
 
+# -- strict shape of an auto policy ---------------------------------------------
+
+# Every rule is opt-in per key, so a mistyped key or value would silently drop a
+# guard. An auto policy may hold only these keys, with these types; `None`
+# counts as absent.
+_AUTO_POLICY_SHAPE: dict[str, Any] = {
+    "mode": str,
+    "auto_reply": {
+        "enabled": bool,
+        "allow_when": {
+            "sender_in": list,
+            "intent_in": list,
+            "confidence_min": (int, float),
+            "business_hours_only": bool,
+        },
+        "never_when": {
+            "contains_money_or_credentials": bool,
+            "is_group": bool,
+            "first_message_from_contact": bool,
+        },
+    },
+    "rate_limit": {"max_auto_per_hour": int},
+}
+
+
+def _shape_problem(value: Any, shape: Any, path: str = "") -> str | None:
+    """First unknown key or wrongly typed value in `value`, or None."""
+    if isinstance(shape, dict):
+        if not isinstance(value, dict):
+            return f"{path} must be an object"
+        for key, item in value.items():
+            where = f"{path}.{key}" if path else str(key)
+            if key not in shape:
+                return f"unknown key {where!r}"
+            if item is not None:
+                problem = _shape_problem(item, shape[key], where)
+                if problem is not None:
+                    return problem
+        return None
+    # bool is a subclass of int: `true` is not a number here.
+    if not isinstance(value, shape) or (isinstance(value, bool) and shape is not bool):
+        return f"{path} has the wrong type ({type(value).__name__})"
+    return None
+
+
 # -- evaluation -----------------------------------------------------------------
 
 
@@ -266,6 +312,9 @@ def _evaluate(policy: Any, context: SendContext) -> Decision:
         return Decision("queue", "policy mode is assisted — every send requires human approval")
 
     # mode == MODE_AUTO (auto-validated): auto only if *all* conditions hold.
+    problem = _shape_problem(policy, _AUTO_POLICY_SHAPE)
+    if problem is not None:
+        return Decision("deny", f"malformed policy: {problem} — failing closed")
     auto_reply = policy.get("auto_reply") or {}
     if not auto_reply.get("enabled", False):
         return Decision("queue", "auto_reply.enabled is false — queued for human approval")
