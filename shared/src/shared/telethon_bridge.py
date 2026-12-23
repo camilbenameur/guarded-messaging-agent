@@ -57,7 +57,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from shared.bridge import BridgeEvent
+from shared.bridge import BridgeEvent, MediaUnavailable
 from shared.fake_bridge import UnknownCursorError
 
 try:  # POSIX inter-process lock; absent on Windows (then no lock is taken).
@@ -94,6 +94,13 @@ class BridgeRateLimited(BridgeError):
     def __init__(self, retry_after: float, message: str | None = None) -> None:
         super().__init__(message or f"Telegram flood wait: retry in {retry_after:.0f}s")
         self.retry_after = retry_after
+
+
+class BridgeMediaUnavailable(BridgeError, MediaUnavailable):
+    """This message's media can never be downloaded; retrying would not help."""
+
+    def __init__(self, reason: str, message: str) -> None:
+        MediaUnavailable.__init__(self, reason, message)
 
 
 def make_event_id(ts: int, chat_id: str, message_id: int) -> str:
@@ -424,19 +431,25 @@ class TelethonBridge:
 
         msg = await self._retry(get)
         if msg is None:
-            raise BridgeError(f"message {chat_id}.{message_id} not found (deleted?)")
+            raise BridgeMediaUnavailable(
+                "deleted", f"message {chat_id}.{message_id} not found (deleted?)"
+            )
         return msg
 
     async def _download(self, client: Any, chat_id: int, message_id: int) -> bytes:
         msg = await self._fetch_message(client, chat_id, message_id)
         size = getattr(_file_obj(msg), "size", None)
         if size is not None and size > self.max_media_bytes:
-            raise BridgeError(
-                f"media {chat_id}.{message_id} is {size} bytes, over the {self.max_media_bytes} cap"
+            raise BridgeMediaUnavailable(
+                "too large",
+                f"media {chat_id}.{message_id} is {size} bytes, "
+                f"over the {self.max_media_bytes} cap",
             )
         data = await self._retry(lambda: client.download_media(msg, file=bytes))
         if data is None:
-            raise BridgeError(f"message {chat_id}.{message_id} has no downloadable media")
+            raise BridgeMediaUnavailable(
+                "no media", f"message {chat_id}.{message_id} has no downloadable media"
+            )
         return bytes(data)
 
     async def _send(self, client: Any, chat_id: int, text: str) -> str:

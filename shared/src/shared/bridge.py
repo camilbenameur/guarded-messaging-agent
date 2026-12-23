@@ -38,6 +38,17 @@ class BridgeEvent:
     is_group: bool | None = None
 
 
+class MediaUnavailable(Exception):
+    """`download_media` raises this when the media can never be fetched (too large,
+    message deleted, nothing attached). Any other error is worth a retry.
+    `reason` is a short text the ingest worker stores in place of the content.
+    """
+
+    def __init__(self, reason: str, message: str | None = None) -> None:
+        super().__init__(message or reason)
+        self.reason = reason
+
+
 class Bridge(Protocol):
     """The interface the ingestion worker (and gated send path) code against.
 

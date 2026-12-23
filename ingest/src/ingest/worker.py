@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
-from shared.bridge import Bridge, BridgeEvent
+from shared.bridge import Bridge, BridgeEvent, MediaUnavailable
 from shared.store import Message, Modality, Store
 
 logger = logging.getLogger(__name__)
@@ -133,9 +133,10 @@ class Worker:
     # -- ingest loop ----------------------------------------------------------
 
     def run_once(self) -> int:
-        """Poll the bridge for events after the persisted cursor, route and
-        persist each one, then advance the cursor. Returns the number of
-        events ingested (0 if nothing new).
+        """Poll the bridge for events after the persisted cursor, then route and
+        persist each one, advancing the cursor after each: an error part-way
+        keeps what was done. Returns the number of events ingested (0 if
+        nothing new).
 
         Safe to call repeatedly, including across process restarts: the
         cursor is read from and written back to the store, and
@@ -146,8 +147,7 @@ class Worker:
         events = self.bridge.poll(cursor)
         for event in events:
             self._ingest_event(event)
-        if events:
-            self.store.set_cursor(self.cursor_key, events[-1].id)
+            self.store.set_cursor(self.cursor_key, event.id)
         return len(events)
 
     def run_forever(self, interval: float) -> None:
@@ -178,7 +178,17 @@ class Worker:
                 )
             )
         elif event.modality in _DERIVED_MODALITIES:
-            media_path = self._download_media(event)
+            if self.store.get_message(event.id) is not None:
+                return  # replayed event: nothing to download again
+            content_text, processed, media_path = _PLACEHOLDER_TEXT[event.modality], 0, None
+            try:
+                media_path = self._download_media(event)
+            except MediaUnavailable as exc:
+                # Retrying cannot help, and one such message must not hold up the rest.
+                logger.warning(
+                    "worker.media_unavailable", extra={"id": event.id, "reason": exc.reason}
+                )
+                content_text, processed = f"{content_text[:-1]}: {exc.reason}]", 1
             self.store.upsert_message(
                 Message(
                     id=event.id,
@@ -187,10 +197,10 @@ class Worker:
                     ts=event.ts,
                     direction=event.direction,
                     modality=event.modality,
-                    content_text=_PLACEHOLDER_TEXT[event.modality],
+                    content_text=content_text,
                     media_path=str(media_path) if media_path is not None else None,
                     media_meta=media_meta,
-                    processed=0,
+                    processed=processed,
                 )
             )
         elif event.modality in _ATTACHMENT_MODALITIES:
