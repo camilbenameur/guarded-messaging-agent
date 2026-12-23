@@ -178,3 +178,65 @@ def test_concurrent_auto_sends_respect_rate_limit(store: Store) -> None:
     assert store.count_audit("send", chat_id="chat-1", approved_by="auto-policy") == 2
     # exactly one audit row per decision
     assert len(store.list_audit(limit=100)) == THREADS
+
+
+class HeldBridge(SlowBridge):
+    """`send_text` does not return until the test says so."""
+
+    def __init__(self) -> None:
+        super().__init__(delay=0)
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def send_text(self, chat_id: str, text: str) -> str:
+        self.entered.set()
+        assert self.release.wait(timeout=30)
+        return super().send_text(chat_id, text)
+
+
+def _while_a_send_is_held(gate: SendGate, bridge: HeldBridge, act: Callable[[], Any]) -> Any:
+    sender = threading.Thread(target=gate.request_send, args=("chat-1", "held"))
+    sender.start()
+    assert bridge.entered.wait(timeout=10)
+    try:
+        return act()
+    finally:
+        bridge.release.set()
+        sender.join(timeout=30)
+
+
+def test_a_request_that_ends_in_the_queue_does_not_wait_for_a_send(store: Store) -> None:
+    store.set_policy("chat-1", auto_policy(max_per_hour=10))
+    bridge = HeldBridge()
+    gate = SendGate(store, bridge=bridge, clock=lambda: float(NOW))
+    results: list[GateResult] = []
+
+    def ask() -> bool:
+        other = threading.Thread(
+            target=lambda: results.append(gate.request_send("chat-9", "no policy")), daemon=True
+        )
+        other.start()
+        other.join(timeout=5)
+        return other.is_alive()
+
+    assert not _while_a_send_is_held(gate, bridge, ask), "queued request waited for the send"
+    assert [r.status for r in results] == ["queued"]
+
+
+def test_policy_is_read_again_after_waiting_for_another_send(store: Store) -> None:
+    store.set_policy("chat-1", auto_policy(max_per_hour=10))
+    bridge = HeldBridge()
+    gate = SendGate(store, bridge=bridge, clock=lambda: float(NOW))
+    results: list[GateResult] = []
+    second = threading.Thread(target=lambda: results.append(gate.request_send("chat-1", "next")))
+
+    def switch_to_manual_while_the_second_waits() -> None:
+        second.start()
+        time.sleep(0.2)
+        store.set_policy("chat-1", {"mode": "manual"})
+
+    _while_a_send_is_held(gate, bridge, switch_to_manual_while_the_second_waits)
+    second.join(timeout=30)
+
+    assert [r.status for r in results] == ["queued"]
+    assert [m["text"] for m in bridge.outbox] == ["held"]

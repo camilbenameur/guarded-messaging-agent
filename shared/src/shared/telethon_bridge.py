@@ -15,6 +15,9 @@ Design points
   (`<session>.lock`). The ingest worker and the MCP server share one session
   file; this keeps them from using the same auth key and the same SQLite
   session at the same time. Pass `keep_connected=True` to hold the connection.
+  A send waits at most `send_wait` seconds for it and then raises `BridgeBusy`:
+  the holder may be sleeping on a flood wait, and the send gate decided on the
+  policy of the moment.
 - **Read-only except `send_text`.** Only these Telethon calls are ever made:
   `connect`, `is_user_authorized`, `disconnect`, `iter_dialogs`, `iter_messages`,
   `get_messages`, `get_input_entity`, `download_media`, `send_message`. Nothing
@@ -82,6 +85,7 @@ DEFAULT_MAX_MEDIA_BYTES = 25 * 1024 * 1024
 DEFAULT_MAX_FLOOD_WAIT = 900.0
 DEFAULT_MAX_FLOOD_RETRIES = 3
 DEFAULT_SETTLE_SECONDS = 5
+DEFAULT_SEND_WAIT = 30.0
 
 Key = tuple[int, str, int]  # (ts, chat_id, message_id)
 
@@ -100,6 +104,10 @@ class BridgeRateLimited(BridgeError, SendNotDelivered):
     def __init__(self, retry_after: float, message: str | None = None) -> None:
         super().__init__(message or f"Telegram flood wait: retry in {retry_after:.0f}s")
         self.retry_after = retry_after
+
+
+class BridgeBusy(BridgeError, SendNotDelivered):
+    """The session stayed in use for longer than a send is willing to wait."""
 
 
 class BridgeSendNotDelivered(BridgeError, SendNotDelivered):
@@ -241,6 +249,7 @@ class TelethonBridge:
         max_flood_wait: float = DEFAULT_MAX_FLOOD_WAIT,
         max_flood_retries: int = DEFAULT_MAX_FLOOD_RETRIES,
         settle_seconds: int = DEFAULT_SETTLE_SECONDS,
+        send_wait: float = DEFAULT_SEND_WAIT,
         include_channels: bool = False,
         include_service_chat: bool = False,
         keep_connected: bool = False,
@@ -264,6 +273,7 @@ class TelethonBridge:
         self.max_flood_wait = max_flood_wait
         self.max_flood_retries = max_flood_retries
         self.settle_seconds = settle_seconds
+        self.send_wait = send_wait
         self.include_channels = include_channels
         self.include_service_chat = include_service_chat
         self.keep_connected = keep_connected
@@ -276,8 +286,14 @@ class TelethonBridge:
 
     # -- sync <-> async plumbing ------------------------------------------------
 
-    def _run(self, coro_factory: Callable[[], Awaitable[Any]]) -> Any:
-        with self._op_lock:
+    def _run(
+        self, coro_factory: Callable[[], Awaitable[Any]], deadline: float | None = None
+    ) -> Any:
+        """Run one operation at a time. `deadline` (monotonic) bounds the wait."""
+        wait = -1 if deadline is None else max(0.0, deadline - time.monotonic())
+        if not self._op_lock.acquire(timeout=wait):
+            raise BridgeBusy("another Telegram operation is still running")
+        try:
             if self._loop is None:
                 with self._start_lock:
                     if self._loop is None:
@@ -292,6 +308,8 @@ class TelethonBridge:
                 return await coro_factory()
 
             return asyncio.run_coroutine_threadsafe(runner(), self._loop).result()
+        finally:
+            self._op_lock.release()
 
     def close(self) -> None:
         """Disconnect (if held) and stop the private loop."""
@@ -324,16 +342,28 @@ class TelethonBridge:
             client, self._client = self._client, None
             await client.disconnect()
 
-    def _acquire_lock(self) -> Any:
+    def _acquire_lock(self, deadline: float | None = None) -> Any:
         if not (self._use_lock and fcntl is not None):
             return None
         self.session_path.parent.mkdir(parents=True, exist_ok=True)
         fh = open(self.session_path.with_name(self.session_path.name + ".lock"), "a")  # noqa: SIM115
-        fcntl.flock(fh, fcntl.LOCK_EX)
-        return fh
+        if deadline is None:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            return fh
+        while True:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fh
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    fh.close()
+                    raise BridgeBusy("the Telegram session is in use by another process") from None
+                time.sleep(0.05)
 
-    async def _with_client(self, work: Callable[[Any], Awaitable[Any]]) -> Any:
-        lock = self._acquire_lock()
+    async def _with_client(
+        self, work: Callable[[Any], Awaitable[Any]], deadline: float | None = None
+    ) -> Any:
+        lock = self._acquire_lock(deadline)
         try:
             if self._client is None:
                 if self._client_factory is None and not self.session_path.exists():
@@ -400,9 +430,13 @@ class TelethonBridge:
         if not text or not text.strip():
             raise _InvalidSend("refusing to send an empty message")
         requested = threading.Event()  # set once the message may have left
+        deadline = time.monotonic() + self.send_wait
         try:
             return self._run(
-                lambda: self._with_client(lambda c: self._send(c, chat, text, requested))
+                lambda: self._with_client(
+                    lambda c: self._send(c, chat, text, requested), deadline
+                ),
+                deadline,
             )
         except SendNotDelivered:
             raise

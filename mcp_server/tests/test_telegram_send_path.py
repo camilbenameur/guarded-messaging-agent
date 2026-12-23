@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+
 import pytest
 from shared.fake_telethon import FakeChat, FakeMessage, FakeTelegramClient
 from shared.store import Message, Store
@@ -185,3 +187,25 @@ def test_a_failure_that_proves_nothing_left_keeps_the_send_releasable(
     setattr(client, method, original)
     assert gate.approve(queue_id).status == "sent"
     assert client.sent == [(42, "hello")]
+
+
+def test_auto_send_is_queued_when_the_session_stays_busy(store, client, tmp_path):
+    """The worker holds the session lock for as long as a flood wait lasts."""
+    fcntl = pytest.importorskip("fcntl")
+    bridge = TelethonBridge(
+        1, "h", tmp_path / "s", client_factory=lambda: client, send_wait=0.2
+    )
+    bridge._use_lock = True  # off by default with a fake client
+    store.set_policy("42", auto_policy())
+
+    with open(tmp_path / "s.session.lock", "a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        # the timer only keeps a bridge that waits for ever from hanging the test
+        unstick = threading.Timer(5, fcntl.flock, (held, fcntl.LOCK_UN))
+        unstick.start()
+        res = make_gate(store, bridge).request_send("42", "ok")
+        unstick.cancel()
+
+    assert res.status == "queued" and "BridgeBusy" in res.reason
+    assert client.sent == [] and client.calls == []
+    assert make_gate(store, bridge).approve(res.queue_id).status == "sent"

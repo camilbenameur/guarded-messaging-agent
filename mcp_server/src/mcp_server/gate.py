@@ -26,9 +26,10 @@ still counts against the rate limit.
 Concurrency: `approve` claims a queue row with a compare-and-set
 (`pending` -> `sending`) before calling the bridge, so two approvers can never
 both send it; a bridge error releases the claim only if it is a
-`SendNotDelivered`, since any other error may follow a delivery. `request_send` holds
-`Store.send_lock` from the rate-limit count to the audit row, so concurrent
-auto sends in one process cannot overshoot `max_auto_per_hour`.
+`SendNotDelivered`, since any other error may follow a delivery. An auto
+send holds `Store.send_lock` from the rate-limit count to the audit row, so
+concurrent ones in one process cannot overshoot `max_auto_per_hour`; a request
+that is refused or queued does not take it.
 
 This module is the only place in the codebase allowed to call
 `Bridge.send_text`. Every decision writes exactly one audit row, so nothing
@@ -130,20 +131,30 @@ class SendGate:
         """Gate one send request. See the module docstring for the flow;
         every branch writes exactly one audit row.
         """
+        # A refusal or a queued request must not wait behind a send in progress.
+        now = int(self._clock())
+        outcome = self._evaluate(chat_id, text, intent, confidence, now)
+        if isinstance(outcome, GateResult):
+            return outcome
         # The rate-limit count, the send and its audit row must be one unit:
         # otherwise concurrent requests all read the same count and all send.
         with self._store.send_lock:
-            return self._request_send_locked(chat_id, text, intent, confidence)
+            # Read again: kill switch, policy and budget may have changed while waiting.
+            now = int(self._clock())
+            outcome = self._evaluate(chat_id, text, intent, confidence, now)
+            if isinstance(outcome, GateResult):
+                return outcome
+            return self._auto_send(chat_id, text, outcome, now)
 
-    def _request_send_locked(
+    def _evaluate(
         self,
         chat_id: str,
         text: str,
         intent: str | None,
         confidence: float | None,
-    ) -> GateResult:
-        now = int(self._clock())
-
+        now: int,
+    ) -> GateResult | Decision:
+        """Refuse or queue the request, or return the decision that lets it leave."""
         if kill_switch_on():
             return self._deny(chat_id, text, "kill switch active (SEND_KILL_SWITCH)", now)
 
@@ -155,7 +166,9 @@ class SendGate:
             return self._deny(chat_id, text, decision.reason, now)
         if decision.outcome == "queue":
             return self._enqueue(chat_id, text, decision.reason, now)
+        return decision
 
+    def _auto_send(self, chat_id: str, text: str, decision: Decision, now: int) -> GateResult:
         # decision.outcome == "allow" — auto-policy pass.
         if self._bridge is None:
             return self._enqueue(
