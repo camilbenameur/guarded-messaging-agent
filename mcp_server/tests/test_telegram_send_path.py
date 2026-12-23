@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+
 import pytest
 from shared.fake_telethon import FakeChat, FakeMessage, FakeTelegramClient
 from shared.store import Message, Store
@@ -174,3 +176,42 @@ def test_a_lost_reply_on_an_auto_send_is_not_queued_and_uses_the_budget(store):
     assert gate.list_pending() == []
     assert gate.request_send("42", "ok").status == "queued"  # rate limit
     assert client.sent == [(42, "ok")]
+
+
+# -- a send does not wait without limit ---------------------------------------------
+
+
+def test_a_long_flood_wait_queues_the_send_instead_of_blocking(store, client):
+    client.flood = {"send_message": [60]}
+    bridge = TelethonBridge(1, "h", "x", client_factory=lambda: client, sleep=_NoSleep())
+    store.set_policy("42", auto_policy())
+
+    result = make_gate(store, bridge).request_send("42", "ok")
+
+    assert result.status == "queued" and "BridgeRateLimited" in result.reason
+    assert client.sent == []
+
+
+def test_a_busy_session_queues_the_send_instead_of_blocking(store, client, tmp_path):
+    fcntl = pytest.importorskip("fcntl")
+    session = tmp_path / "s.session"
+    bridge = TelethonBridge(1, "h", session, client_factory=lambda: client, sleep=_NoSleep())
+    bridge._use_lock = True  # off with a fake client by default
+    bridge.send_max_wait = 0.3
+    store.set_policy("42", auto_policy())
+    gate = make_gate(store, bridge)
+    results = []
+    sender = threading.Thread(
+        target=lambda: results.append(gate.request_send("42", "ok")), daemon=True
+    )
+
+    with open(tmp_path / "s.session.lock", "a") as held:  # the ingest worker's lock
+        fcntl.flock(held, fcntl.LOCK_EX)
+        sender.start()
+        sender.join(timeout=5)
+        blocked = sender.is_alive()
+    sender.join(timeout=5)
+
+    assert not blocked
+    assert results[0].status == "queued" and "BridgeBusy" in results[0].reason
+    assert client.sent == []

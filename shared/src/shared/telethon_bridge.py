@@ -27,6 +27,10 @@ Design points
   than `max_flood_wait` or too many retries raises `BridgeRateLimited`
   carrying `retry_after`; nothing is lost because the cursor only advances for
   events that were returned.
+- **A send has a deadline.** Somebody is waiting for it: it gives up, before
+  anything is sent, after `send_max_wait` seconds of waiting for the session
+  lock (`BridgeBusy`), or if flood waits would add up to more than that
+  (`BridgeRateLimited`). Polls and downloads keep waiting as above.
 - **Event ids encode the cursor.** The worker persists the id of the last event as
   its cursor, and Telegram message ids are only unique per chat, so an id is
   `tg.<unix ts>.<chat id>.<message id>`. `poll(after)` returns events whose
@@ -80,6 +84,7 @@ DEFAULT_MAX_EVENTS = 500
 DEFAULT_MAX_MEDIA_BYTES = 25 * 1024 * 1024
 DEFAULT_MAX_FLOOD_WAIT = 900.0
 DEFAULT_MAX_FLOOD_RETRIES = 3
+DEFAULT_SEND_MAX_WAIT = 20.0
 
 Key = tuple[int, str, int]  # (ts, chat_id, message_id)
 
@@ -102,6 +107,10 @@ class BridgeRateLimited(BridgeError):
 
 class BridgeMediaError(BridgeError, PermanentMediaError):
     """This message's media will never be downloadable."""
+
+
+class BridgeBusy(BridgeError):
+    """Another process kept the session too long. Nothing was done."""
 
 
 class BridgeSendUnknown(BridgeError, SendOutcomeUnknown):
@@ -247,6 +256,7 @@ class TelethonBridge:
         max_media_bytes: int = DEFAULT_MAX_MEDIA_BYTES,
         max_flood_wait: float = DEFAULT_MAX_FLOOD_WAIT,
         max_flood_retries: int = DEFAULT_MAX_FLOOD_RETRIES,
+        send_max_wait: float = DEFAULT_SEND_MAX_WAIT,
         include_channels: bool = False,
         include_service_chat: bool = False,
         keep_connected: bool = False,
@@ -269,6 +279,7 @@ class TelethonBridge:
         self.max_media_bytes = max_media_bytes
         self.max_flood_wait = max_flood_wait
         self.max_flood_retries = max_flood_retries
+        self.send_max_wait = send_max_wait
         self.include_channels = include_channels
         self.include_service_chat = include_service_chat
         self.keep_connected = keep_connected
@@ -329,16 +340,31 @@ class TelethonBridge:
             client, self._client = self._client, None
             await client.disconnect()
 
-    def _acquire_lock(self) -> Any:
+    def _acquire_lock(self, timeout: float | None = None) -> Any:
         if not (self._use_lock and fcntl is not None):
             return None
         self.session_path.parent.mkdir(parents=True, exist_ok=True)
         fh = open(self.session_path.with_name(self.session_path.name + ".lock"), "a")  # noqa: SIM115
-        fcntl.flock(fh, fcntl.LOCK_EX)
-        return fh
+        if timeout is None:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            return fh
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fh
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    fh.close()
+                    raise BridgeBusy(
+                        f"the Telegram session stayed busy for {timeout:.0f}s; nothing was done"
+                    ) from None
+                time.sleep(0.1)
 
-    async def _with_client(self, work: Callable[[Any], Awaitable[Any]]) -> Any:
-        lock = self._acquire_lock()
+    async def _with_client(
+        self, work: Callable[[Any], Awaitable[Any]], lock_timeout: float | None = None
+    ) -> Any:
+        lock = self._acquire_lock(lock_timeout)
         try:
             if self._client is None:
                 if self._client_factory is None and not self.session_path.exists():
@@ -368,16 +394,24 @@ class TelethonBridge:
             if lock is not None:
                 lock.close()  # releases the flock
 
-    async def _retry(self, factory: Callable[[], Awaitable[Any]]) -> Any:
+    async def _retry(
+        self, factory: Callable[[], Awaitable[Any]], max_total_wait: float | None = None
+    ) -> Any:
         flood = _flood_error_type()
         attempt = 0
+        slept = 0.0
         while True:
             try:
                 return await factory()
             except flood as exc:
                 wait = float(getattr(exc, "seconds", 0)) + 1.0
                 attempt += 1
-                if wait > self.max_flood_wait or attempt > self.max_flood_retries:
+                slept += wait
+                if (
+                    wait > self.max_flood_wait
+                    or attempt > self.max_flood_retries
+                    or (max_total_wait is not None and slept > max_total_wait)
+                ):
                     raise BridgeRateLimited(wait) from exc
                 logger.warning("telegram.flood_wait", extra={"seconds": wait, "attempt": attempt})
                 await self._sleep(wait)
@@ -406,7 +440,11 @@ class TelethonBridge:
             ) from None
         if not text or not text.strip():
             raise ValueError("refusing to send an empty message")
-        return self._run(lambda: self._with_client(lambda c: self._send(c, chat, text)))
+        return self._run(
+            lambda: self._with_client(
+                lambda c: self._send(c, chat, text), lock_timeout=self.send_max_wait
+            )
+        )
 
     # -- implementations ------------------------------------------------------------
 
@@ -494,5 +532,6 @@ class TelethonBridge:
                     raise BridgeSendUnknown(f"{type(exc).__name__}: {exc}") from exc
                 raise
 
-        sent = await self._retry(send)  # a flood-wait means "not sent", so retrying is safe
+        # A flood-wait means "not sent", so retrying is safe.
+        sent = await self._retry(send, max_total_wait=self.send_max_wait)
         return make_event_id(_msg_ts(sent), str(chat_id), int(sent.id))
