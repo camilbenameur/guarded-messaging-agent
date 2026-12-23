@@ -199,6 +199,16 @@ def test_per_chat_limit_never_skips_a_chats_tail():
     assert seen == [f"b{i}" for i in range(1, 11)] + ["q"]
 
 
+def test_a_full_page_of_skipped_messages_does_not_freeze_polling():
+    skipped = [FakeMessage(i, T0 + i) for i in range(1, 201)]  # dice, polls, joins...
+    busy = FakeChat(1, [*skipped, FakeMessage(201, T0 + 201, "after the run")])
+    quiet = FakeChat(2, [FakeMessage(1, T0, "first"), FakeMessage(2, T0 + 500, "later")])
+    bridge, _ = make_bridge(FakeTelegramClient([busy, quiet]))  # default page: 200
+    first = bridge.poll(None)
+    assert [e.text for e in first] == ["first", "after the run", "later"]
+    assert bridge.poll(first[0].id) == first[1:]
+
+
 def test_bad_cursor_raises():
     bridge, _ = make_bridge(FakeTelegramClient([]))
     with pytest.raises(UnknownCursorError):

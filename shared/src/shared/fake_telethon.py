@@ -124,9 +124,10 @@ class FakeTelegramClient:
         for chat in self.chats.values():
             yield chat
 
-    async def iter_messages(self, entity, offset_date=None, reverse=False, limit=None):
+    async def iter_messages(self, entity, offset_date=None, reverse=False, limit=None, min_id=0):
         self._maybe_flood("iter_messages")
         msgs = sorted(self.chats[entity].messages, key=lambda m: (m.ts, m.id))
+        msgs = [m for m in msgs if m.id > min_id]
         if offset_date is not None:
             msgs = [m for m in msgs if (m.date > offset_date if reverse else m.date < offset_date)]
         if not reverse:

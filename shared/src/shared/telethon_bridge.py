@@ -391,26 +391,35 @@ class TelethonBridge:
             chat_id = str(dialog.id)
             is_group = bool(getattr(dialog, "is_group", False))
 
-            async def fetch(entity=dialog.entity) -> list[Any]:
+            async def fetch(entity=dialog.entity, **start: Any) -> list[Any]:
                 return [
                     m
                     async for m in client.iter_messages(
-                        entity, offset_date=offset, reverse=True, limit=self.per_chat_limit
+                        entity, reverse=True, limit=self.per_chat_limit, **start
                     )
                 ]
 
-            msgs = await self._retry(fetch)
-            last_seen: Key | None = None
-            for msg in msgs:
-                key: Key = (_msg_ts(msg), chat_id, int(msg.id))
-                last_seen = key
-                if cursor is not None and key <= cursor:
-                    continue
-                ev = message_to_event(msg, chat_id, is_group=is_group)
-                if ev is not None:
-                    collected.append((key, ev))
-            if len(msgs) >= self.per_chat_limit and last_seen is not None:
-                horizon = last_seen if horizon is None else min(horizon, last_seen)
+            msgs = await self._retry(lambda: fetch(offset_date=offset))
+            while msgs:
+                found = False
+                for msg in msgs:
+                    key: Key = (_msg_ts(msg), chat_id, int(msg.id))
+                    if cursor is not None and key <= cursor:
+                        continue
+                    ev = message_to_event(msg, chat_id, is_group=is_group)
+                    if ev is not None:
+                        collected.append((key, ev))
+                        found = True
+                if len(msgs) < self.per_chat_limit:
+                    break  # read to the chat's end
+                last = msgs[-1]
+                if found:
+                    last_key = (_msg_ts(last), chat_id, int(last.id))
+                    horizon = last_key if horizon is None else min(horizon, last_key)
+                    break
+                # A full page with nothing to return: stopping here would hold
+                # the cursor, and every other chat, on the same page for ever.
+                msgs = await self._retry(lambda last_id=last.id: fetch(min_id=last_id))
 
         collected.sort(key=lambda kv: kv[0])
         if horizon is not None:  # a limited chat may have more: don't skip past its tail
