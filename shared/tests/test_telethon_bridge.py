@@ -227,6 +227,15 @@ def test_message_landing_during_a_poll_in_a_chat_already_read_is_not_lost():
     assert [e.text for e in first + second] == ["one", "two", "landed in 1", "landed in 2"]
 
 
+def test_a_run_of_service_messages_does_not_stall_the_poll():
+    joins = [FakeMessage(i, T0 + i, action=object()) for i in range(1, 6)]
+    group = FakeChat(-1001, joins, is_user=False, is_group=True)
+    alice = FakeChat(42, [FakeMessage(1, T0 + 100, "after the joins")])
+    bridge, _ = make_bridge(FakeTelegramClient([group, alice]), per_chat_limit=4)
+
+    assert [e.text for e in bridge.poll(None)] == ["after the joins"]
+
+
 def test_bad_cursor_raises():
     bridge, _ = make_bridge(FakeTelegramClient([]))
     with pytest.raises(UnknownCursorError):
