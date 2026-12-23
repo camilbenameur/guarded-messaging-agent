@@ -326,3 +326,36 @@ def test_list_messages_pages_by_id_within_one_chat(mcp: MCPServer) -> None:
     for unknown in ("nope", "m20"):  # m20 belongs to chat-2
         with pytest.raises(ToolError, match="no message with id"):
             call(mcp, "list_messages", chat_id="chat-1", before_id=unknown)
+
+
+@pytest.mark.parametrize("asked, got", [(-1, 0), (0, 0), (10**9, 200)])
+def test_tool_limits_are_bounded(
+    mcp: MCPServer, store: Store, monkeypatch: pytest.MonkeyPatch, asked: int, got: int
+) -> None:
+    """SQLite reads a negative LIMIT as "all rows", and the model picks the number."""
+    for i in range(100, 320):
+        store.upsert_message(_msg(i))
+    read: list[int] = []
+    list_messages = store.list_messages
+
+    def spy(chat_id: str, **kw: Any) -> list[dict[str, Any]]:
+        found = list_messages(chat_id, **kw)
+        read.append(len(found))
+        return found
+
+    monkeypatch.setattr(store, "list_messages", spy)
+    listed = rows(mcp, "list_messages", chat_id="chat-1", limit=asked)
+    assert len([r for r in listed if r != []]) == got  # an empty list comes as one "[]"
+    hits = rows(mcp, "search_messages", query="message", limit=asked)
+    assert len([r for r in hits if r != []]) == got
+    call(mcp, "draft_reply", chat_id="chat-1", instructions="yes", limit=asked)
+    call(mcp, "analyze_conversation", chat_id="chat-1", limit=asked)
+    call(mcp, "summarize_chat", chat_id="chat-1", limit=asked)
+    assert read == [got] * 4
+
+
+@pytest.mark.parametrize("asked, got", [(-1, 1), (10**9, 101)])
+def test_context_radius_is_bounded(mcp: MCPServer, store: Store, asked: int, got: int) -> None:
+    for i in range(100, 320):
+        store.upsert_message(_msg(i))
+    assert len(rows(mcp, "get_message_context", message_id="m200", radius=asked)) == got

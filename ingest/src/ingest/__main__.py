@@ -45,7 +45,8 @@ def cursor_key_for(env: Mapping[str, str], store: Store) -> str:
 
 def run(worker: Worker, interval: float, *, sleep=time.sleep, max_loops: int | None = None) -> None:
     """Poll forever. A transport error (flood wait, network, expired session)
-    never kills the loop and never advances the cursor; it backs off and retries.
+    never kills the loop and never moves the cursor past an event that was not
+    stored; it backs off and retries.
     """
     from shared.telethon_bridge import BridgeRateLimited
 

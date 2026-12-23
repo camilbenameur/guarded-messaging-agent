@@ -86,7 +86,6 @@ _REF_RE = re.compile(r"^(-?\d+)\.(\d+)$")
 
 DEFAULT_BACKFILL_DAYS = 7
 DEFAULT_PER_CHAT_LIMIT = 200
-DEFAULT_MAX_EVENTS = 500
 DEFAULT_MAX_MEDIA_BYTES = 25 * 1024 * 1024
 DEFAULT_MAX_FLOOD_WAIT = 900.0
 DEFAULT_MAX_FLOOD_RETRIES = 3
@@ -260,7 +259,6 @@ class TelethonBridge:
         clock: Callable[[], float] = time.time,
         backfill_days: float = DEFAULT_BACKFILL_DAYS,
         per_chat_limit: int = DEFAULT_PER_CHAT_LIMIT,
-        max_events: int = DEFAULT_MAX_EVENTS,
         max_media_bytes: int = DEFAULT_MAX_MEDIA_BYTES,
         max_flood_wait: float = DEFAULT_MAX_FLOOD_WAIT,
         max_flood_retries: int = DEFAULT_MAX_FLOOD_RETRIES,
@@ -286,7 +284,6 @@ class TelethonBridge:
         self._clock = clock
         self.backfill_days = backfill_days
         self.per_chat_limit = per_chat_limit
-        self.max_events = max_events
         self.max_media_bytes = max_media_bytes
         self.max_flood_wait = max_flood_wait
         self.max_flood_retries = max_flood_retries
@@ -562,7 +559,7 @@ class TelethonBridge:
         collected = sorted(collected, key=lambda kv: kv[0])
         if horizon is not None:  # a limited chat may have more: don't skip past its tail
             collected = [kv for kv in collected if kv[0] <= horizon]
-        return [ev for _, ev in collected[: self.max_events]]
+        return [ev for _, ev in collected]
 
     async def _fetch_message(self, client: Any, chat_id: int, message_id: int) -> Any:
         async def get() -> Any:

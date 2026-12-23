@@ -45,7 +45,7 @@ DEFAULT_CURSOR_KEY = "default"
 #: Cost guard: cap how many images `process_pending()` will caption
 #: (across the lifetime of a `Worker` instance) before it starts leaving
 #: image rows pending instead of calling the vision hook. `None` = no cap.
-#: See `Worker.__init__`'s `max_caption_images` param and `_process_image_row`.
+#: See `Worker.__init__`'s `max_caption_images` param and `process_pending`.
 _ENV_MAX_CAPTION_IMAGES = "MAX_CAPTION_IMAGES"
 
 
@@ -305,7 +305,7 @@ class Worker:
 
         Image rows honor `self.max_caption_images` (cost guard): once
         that many images have been captioned by this `Worker` instance,
-        `_process_image_row` stops calling the vision hook and leaves the
+        the vision hook is no longer called, image rows are no longer read, and the
         remaining image rows pending (unchanged placeholder `content_text`,
         `processed = 0`) rather than erroring — cheap to pick up in a later
         `process_pending()` call (this instance once the cap is raised, or a
@@ -326,7 +326,12 @@ class Worker:
         if self.stt is not None and modality in (None, "audio"):
             updated += self._process_rows("audio", self._process_audio_row)
         if self.vision is not None and modality in (None, "image"):
-            updated += self._process_rows("image", self._process_image_row)
+            if not self._caption_cap_reached():
+                updated += self._process_rows("image", self._process_image_row)
+            if self._caption_cap_reached():
+                logger.info(
+                    "vision.max_caption_images_reached", extra={"cap": self.max_caption_images}
+                )
         return updated  # rows of a modality with no hook stay pending
 
     def _process_rows(
@@ -344,6 +349,8 @@ class Worker:
         rows.sort(key=lambda row: self._failures.get(row["id"], (0, 0.0)))
         updated = failures_in_a_row = 0
         for row in [r for r in rows if r["id"] not in aside][:MAX_ROWS_PER_PASS]:
+            if modality == "image" and self._caption_cap_reached():
+                break
             try:
                 updated += process(row)
             except Exception as exc:
@@ -403,20 +410,15 @@ class Worker:
         self.store.finish_processing(row["id"], content_text, media_meta or None)
         return True
 
-    def _process_image_row(self, row: dict[str, Any]) -> bool:
-        """Caption one pending image row, unless `max_caption_images` has
-        already been reached for this `Worker` instance. Returns whether the
-        row was actually processed (`False` means it was left pending by the
-        cost guard, per `process_pending()`'s docstring).
-        """
-        assert self.vision is not None
-        if self.max_caption_images is not None and self._captioned_count >= self.max_caption_images:
-            logger.info(
-                "vision.max_caption_images_reached",
-                extra={"cap": self.max_caption_images, "row_id": row["id"]},
-            )
-            return False
+    def _caption_cap_reached(self) -> bool:
+        return (
+            self.max_caption_images is not None
+            and self._captioned_count >= self.max_caption_images
+        )
 
+    def _process_image_row(self, row: dict[str, Any]) -> bool:
+        """Caption one pending image row."""
+        assert self.vision is not None
         image_bytes = self._read_media(row)
         original_meta = row.get("media_meta") or {}
         result = self.vision.caption(image_bytes, context="")

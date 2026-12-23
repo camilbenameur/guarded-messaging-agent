@@ -35,6 +35,7 @@ class FakeMessage:
     gif: Any = None
     document: Any = None
     file: Any = None
+    web_preview: Any = None
     payload: bytes = b""
 
     @property

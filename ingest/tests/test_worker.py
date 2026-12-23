@@ -325,6 +325,31 @@ def test_cursor_value_is_last_event_id(bridge: FakeBridge, store: Store, media_d
     assert store.get_cursor(worker.cursor_key) == bridge.events[-1].id
 
 
+def test_failed_batch_does_not_download_earlier_media_again(
+    bridge: FakeBridge, store: Store, media_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One event that fails must not send the cursor back over the ones before it."""
+    with_media = [e for e in bridge.events if e.modality in ("audio", "image")]
+    bad = with_media[-1]
+    download = bridge.download_media
+    downloaded: list[str] = []
+
+    def flaky(media_ref: str) -> bytes:
+        if media_ref == bad.media_ref:
+            raise RuntimeError("too large")
+        downloaded.append(media_ref)
+        return download(media_ref)
+
+    monkeypatch.setattr(bridge, "download_media", flaky)
+    worker = _worker(bridge, store, media_dir)
+    for _ in range(3):
+        with pytest.raises(RuntimeError):
+            worker.run_once()
+
+    assert downloaded == [e.media_ref for e in with_media[:-1]]
+    assert store.get_cursor("default") == bridge.events[bridge.events.index(bad) - 1].id
+
+
 def test_cursor_persists_across_worker_restarts(
     bridge: FakeBridge, store: Store, media_dir: Path
 ) -> None:
