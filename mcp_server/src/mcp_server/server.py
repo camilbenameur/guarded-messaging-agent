@@ -114,15 +114,21 @@ def create_mcp_server(
 
     @mcp.tool()
     def list_messages(
-        chat_id: str, before: int | None = None, limit: int = 50
+        chat_id: str, before: int | None = None, limit: int = 50, before_id: str | None = None
     ) -> list[dict[str, Any]]:
         """Fetch the most recent messages in one chat, newest first. Call this
         to read/catch up on a conversation once you have its chat_id (e.g.
-        from list_chats or a search hit). Pass `before` (a message ts) to page
-        further back into history.
+        from list_chats or a search hit). To page further back into history,
+        pass `before_id`: the id of the oldest message you already have.
+        (`before`, a message ts, skips other messages of that same second.)
+        `limit` is capped at 200.
         """
         require_chat(chat_id)
-        return store.list_messages(chat_id, before=before, limit=limit)
+        if before_id is not None:
+            anchor = store.get_message(before_id)
+            if anchor is None or anchor["chat_id"] != chat_id:
+                raise ToolError(f"no message with id {before_id!r} in chat {chat_id!r}")
+        return store.list_messages(chat_id, before=before, limit=limit, before_id=before_id)
 
     @mcp.tool()
     def search_messages(

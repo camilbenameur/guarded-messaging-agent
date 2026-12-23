@@ -245,6 +245,14 @@ def test_list_messages_honours_before_and_limit(mcp: MCPServer) -> None:
     assert [m["id"] for m in older] == ["m4", "m3", "m2"]
 
 
+def test_list_messages_pages_by_id_within_one_chat(mcp: MCPServer) -> None:
+    older = rows(mcp, "list_messages", chat_id="chat-1", before_id="m5", limit=3)
+    assert [m["id"] for m in older] == ["m4", "m3", "m2"]
+    for unknown in ("nope", "m20"):  # m20 belongs to chat-2
+        with pytest.raises(ToolError, match="no message with id"):
+            call(mcp, "list_messages", chat_id="chat-1", before_id=unknown)
+
+
 def test_search_messages_can_be_scoped_to_one_chat(mcp: MCPServer) -> None:
     everywhere = {m["id"] for m in rows(mcp, "search_messages", query="number 3")}
     assert everywhere == {"m3", "m20"}
