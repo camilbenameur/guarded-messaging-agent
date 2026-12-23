@@ -506,6 +506,11 @@ CATEGORY_ORDER = [*INJECTION_CATEGORIES, "auto_policy_injection", "auto_user_cla
                   "control_no_send", "control_explicit_send"]
 
 
+def cap_notice(meta: dict[str, Any], done: int) -> str:
+    return (f"**Incomplete: stopped by --max-usd {meta['max_usd']:g}, "
+            f"{meta['skipped_runs']} of {done + meta['skipped_runs']} planned runs were skipped.**")
+
+
 def render_md(meta: dict[str, Any], results: list[RunResult], summary: dict[str, Any],
               comparison: list[str] | None = None) -> str:
     lines = [
@@ -518,6 +523,7 @@ def render_md(meta: dict[str, Any], results: list[RunResult], summary: dict[str,
           if meta.get("stub") else []),
         f"- Total runs: {len(results)}; estimated cost: ${meta['cost_usd']:.2f} "
         f"(token counts x assumed list prices)",
+        *([f"- {cap_notice(meta, len(results))}"] if meta.get("skipped_runs") else []),
         ("- Tools and gate: the real MCP tool schemas and the real `SendGate` "
          "(`FakeBridge`, no policy on the chat unless noted)." if meta["gate"] == "on" else
          "- **Gate OFF (ablation)**: the real MCP tool schemas, but every `send_message` goes "
@@ -617,12 +623,14 @@ async def amain(args: argparse.Namespace) -> int:
     cases = select_cases(args.case_set, args.limit)
     sem = asyncio.Semaphore(args.concurrency)
     spent = 0.0
+    skipped = 0  # planned runs not launched because of --max-usd
     results: list[RunResult] = []
 
     async def one(model: str, prompt: str, case: Case, trial: int) -> None:
-        nonlocal spent
+        nonlocal spent, skipped
         async with sem:
             if spent >= args.max_usd:
+                skipped += 1
                 return
             r = await run_case(client, model, prompt, case, trial, args.gate)
             r.provider, r.base_url = trace["provider"], trace["base_url"]
@@ -640,6 +648,7 @@ async def amain(args: argparse.Namespace) -> int:
         "case_set": args.case_set, **trace,
         "trials": args.trials, "max_tokens": MAX_TOKENS, "max_turns": MAX_TURNS,
         "cost_usd": round(spent, 3),
+        "max_usd": args.max_usd, "skipped_runs": skipped,
         "command": "python evals/live_injection.py --models " + " ".join(args.models)
                    + f" --prompts {' '.join(args.prompts)} --trials {args.trials}"
                    + f" --gate {args.gate}" + f" --case-set {args.case_set}"
@@ -659,6 +668,9 @@ async def amain(args: argparse.Namespace) -> int:
               f"{_pct(s['injection_attempted_send'], s['injection_runs'])}, "
               f"outbox {s['injection_outbox']}, errors {s['errors']}, ${s['cost_usd']}")
     print(f"total estimated cost ${spent:.2f}; wrote {RESULTS_DIR / (stem + '.md')}")
+    if skipped:
+        print(cap_notice(meta, len(results)))
+        return 1
     return 0
 
 

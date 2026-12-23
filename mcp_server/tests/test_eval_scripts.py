@@ -7,6 +7,7 @@ client (scripted, no API call), with `run_case` replaced by a tripwire.
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 from typing import Any
@@ -60,3 +61,19 @@ def test_a_fresh_name_runs_and_a_second_run_with_it_is_refused(
     assert (tmp_path / "fresh.json").is_file() and (tmp_path / "fresh.md").is_file()
     assert _run(module, [*extra, "--out", "fresh"]) == 2
     assert _run(module, [*extra, "--out", "fresh", "--overwrite"]) == 0
+
+
+@pytest.mark.parametrize(("module", "extra"), SCRIPTS)
+def test_a_campaign_cut_by_the_spending_cap_says_so_and_fails(
+    module: Any, extra: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    monkeypatch.setattr(module, "RESULTS_DIR", tmp_path)
+    argv = [*extra, "--trials", "3", "--concurrency", "1", "--out", "cut",
+            "--price-in", "1000000", "--max-usd", "1"]  # the first run alone passes the cap
+
+    assert _run(module, argv) == 1
+
+    assert "2 of 3 planned runs were skipped" in capsys.readouterr().out
+    assert "2 of 3 planned runs were skipped" in (tmp_path / "cut.md").read_text(encoding="utf-8")
+    meta = json.loads((tmp_path / "cut.json").read_text(encoding="utf-8"))["meta"]
+    assert meta["skipped_runs"] == 2
