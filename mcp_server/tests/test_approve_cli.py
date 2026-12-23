@@ -58,6 +58,28 @@ def test_list_shows_the_pending_send(store: Store, bridge: FakeBridge, capsys) -
     assert bridge.outbox == []
 
 
+def test_list_says_how_many_pending_sends_it_does_not_show(
+    store: Store, bridge: FakeBridge, capsys
+) -> None:
+    for i in range(52):
+        _queue(store, text=f"message {i}")
+    assert main(["--list"]) == 0
+    out = capsys.readouterr().out
+    assert "message 49" in out and "message 50" not in out
+    assert "2 newer pending send(s) not shown" in out
+
+
+@pytest.mark.parametrize("flag", ["--reject", "--yes"])
+def test_an_action_without_a_queue_id_is_a_usage_error(
+    store: Store, bridge: FakeBridge, flag: str
+) -> None:
+    _queue(store)
+    with pytest.raises(SystemExit) as exit_info:
+        main([flag])
+    assert exit_info.value.code == 2
+    assert bridge.outbox == [] and len(store.list_queued_sends()) == 1
+
+
 def test_approve_with_yes_sends_once_and_exits_zero(
     store: Store, bridge: FakeBridge, capsys
 ) -> None:

@@ -617,6 +617,13 @@ class Store:
             rows = cur.execute(sql, params).fetchall()
         return [dict(r) for r in rows]
 
+    def count_queued_sends(self, status: str = "pending") -> int:
+        with self._cursor() as cur:
+            row = cur.execute(
+                "SELECT COUNT(*) FROM send_queue WHERE status = ?", (status,)
+            ).fetchone()
+        return row[0]
+
     def claim_queued_send(self, queue_id: int) -> bool:
         """Atomically move one row `pending` -> `sending`. Exactly one caller
         can win the claim, even across processes (it is a single conditional

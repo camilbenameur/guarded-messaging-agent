@@ -103,6 +103,8 @@ def main(argv: list[str] | None = None) -> int:
         help="release without asking for confirmation (required when stdin is not a terminal)",
     )
     args = parser.parse_args(argv)
+    if args.queue_id is None and (args.reject or args.yes):
+        parser.error("--reject and --yes need a queue id")
 
     store = Store(os.environ.get("STORE_DB_PATH", DEFAULT_DB_PATH))
     try:
@@ -119,6 +121,9 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         for row in pending:
             print("\n".join(_describe(store, row, text_limit=300)))
+        hidden = store.count_queued_sends() - len(pending)
+        if hidden > 0:
+            print(f"{hidden} newer pending send(s) not shown: resolve some of these to see them")
         return 0
 
     if not args.reject and not args.yes:
