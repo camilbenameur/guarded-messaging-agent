@@ -416,6 +416,36 @@ def test_process_pending_can_be_scoped_to_one_modality(
     assert image_msg["processed"] == 0
 
 
+@pytest.mark.parametrize("modality", ["audio", "image", "doc", "video"])
+def test_the_senders_caption_reaches_content_text_and_search(
+    store: Store, tmp_path: Path, modality: str
+) -> None:
+    (tmp_path / "blob").write_bytes(b"not really media")
+    event = {
+        "id": "evt-c",
+        "chat_id": "chat_alice",
+        "sender_id": "alice",
+        "ts": 1751871600,
+        "direction": "in",
+        "modality": modality,
+        "media_ref": "blob",
+        "media_meta": {"caption": "meeting moved, bring the passport"},
+    }
+    scenario = tmp_path / "scenario.json"
+    scenario.write_text(json.dumps([event]), encoding="utf-8")
+    worker = _worker(
+        FakeBridge(scenario), store, tmp_path / "media", stt=_FakeStt(), vision=_FakeVision()
+    )
+    worker.run_once()
+    assert store.search("passport"), "searchable before any derivation pass"
+
+    worker.process_pending()
+
+    content = store.get_message("evt-c")["content_text"]
+    assert content.endswith("(sender caption: meeting moved, bring the passport)"), content
+    assert store.search("passport")
+
+
 # -- reprocess / backfill --------------------------------------------------------
 
 

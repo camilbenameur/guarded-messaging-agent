@@ -10,6 +10,10 @@ Routing per modality:
 - `doc`/`video`   -> `content_text = "[attachment: <name>]"`, `processed = 1`
                      immediately (no derivation needed).
 
+A caption the sender wrote under a media message (`media_meta["caption"]`) is
+appended to `content_text` for every media modality, labelled, so search and
+drafts see it; it is message content, as untrusted as the rest.
+
 `Worker` is constructed with the `Bridge` and `Store`, plus two
 *optional* hooks, `stt` and `vision`, that `process_pending()` calls if
 configured. Neither hook is implemented here — real STT lives in `ingest.stt`
@@ -187,7 +191,7 @@ class Worker:
                     ts=event.ts,
                     direction=event.direction,
                     modality=event.modality,
-                    content_text=_PLACEHOLDER_TEXT[event.modality],
+                    content_text=_with_caption(_PLACEHOLDER_TEXT[event.modality], media_meta),
                     media_path=str(media_path) if media_path is not None else None,
                     media_meta=media_meta,
                     processed=0,
@@ -202,7 +206,9 @@ class Worker:
                     ts=event.ts,
                     direction=event.direction,
                     modality=event.modality,
-                    content_text=f"[attachment: {_attachment_name(event)}]",
+                    content_text=_with_caption(
+                        f"[attachment: {_attachment_name(event)}]", media_meta
+                    ),
                     media_meta=media_meta,
                     processed=1,
                 )
@@ -278,7 +284,9 @@ class Worker:
             media_meta["confidence"] = result.confidence
         if result.duration is not None:
             media_meta["duration"] = result.duration
-        self.store.finish_processing(row["id"], result.text, media_meta or None)
+        self.store.finish_processing(
+            row["id"], _with_caption(result.text, original_meta), media_meta or None
+        )
 
     def _process_image_row(self, row: dict[str, Any]) -> bool:
         """Caption one pending image row, unless `max_caption_images` has
@@ -308,7 +316,11 @@ class Worker:
             media_meta["ocr"] = result.ocr
         if result.confidence is not None:
             media_meta["confidence"] = result.confidence
-        self.store.finish_processing(row["id"], f"[image] {result.text}", media_meta or None)
+        self.store.finish_processing(
+            row["id"],
+            _with_caption(f"[image] {result.text}", original_meta),
+            media_meta or None,
+        )
         self._captioned_count += 1
         return True
 
@@ -318,6 +330,12 @@ class Worker:
         if not media_path:
             raise ValueError(f"message {row['id']!r} is pending but has no media_path")
         return Path(media_path).read_bytes()
+
+
+def _with_caption(content_text: str, media_meta: dict[str, Any] | None) -> str:
+    """`content_text`, followed by the sender's own caption if there is one."""
+    caption = (media_meta or {}).get("caption")
+    return f"{content_text} (sender caption: {caption})" if caption else content_text
 
 
 def _attachment_name(event: BridgeEvent) -> str:
