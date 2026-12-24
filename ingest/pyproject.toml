@@ -11,7 +11,7 @@ dependencies = [
     # The sibling ./shared, never the unrelated PyPI project of the same name:
     # the bound has no match there. Bump it with each release.
     "shared>=0.2,<0.3",
-    "pillow>=10",
+    "pillow>=13.0.0",
     # local STT for voice notes (CTranslate2-backed Whisper). Model
     # weights download on first use — see ingest/Dockerfile (HF_HOME) and
     # docker-compose.yml (./data/models volume) for the on-disk cache.
