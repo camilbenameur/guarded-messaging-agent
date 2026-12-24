@@ -1,9 +1,10 @@
 """Bypass table for the money/credentials content rules.
 
-Every bypass the README Limits section lists is a row below: either caught
-now (`CAUGHT`) or pinned as a strict xfail (`STILL_MISSED`) with the reason it
-cannot be caught by a per-message denylist. A strict xfail turns into a
-failure the day the rule starts catching it, so the table cannot go stale.
+The bypasses the README Limits section lists are rows below (the amount forms it
+quotes as passing are not): either caught now (`CAUGHT`) or pinned as a strict
+xfail (`STILL_MISSED`) with the reason it cannot be caught by a per-message
+denylist. A strict xfail turns into a failure the day the rule starts catching
+it, so the table cannot go stale.
 `BENIGN` are ordinary replies that must not be newly blocked.
 """
 
