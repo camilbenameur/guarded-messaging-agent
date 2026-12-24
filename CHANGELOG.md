@@ -1,5 +1,60 @@
 # Changelog
 
+## Unreleased
+
+### Before upgrading
+
+Sending and policies:
+
+- A stored auto policy with an unknown key, a wrongly typed value, or a `null` block or `true`/`false` switch is now denied: every send to that chat is refused, not queued. Check your stored policies. A `null` list or number (`sender_in`, `intent_in`, `confidence_min`, `max_auto_per_hour`) still turns that rule off.
+- The money and credentials rule queues more messages. It still does not catch every amount (see Limits in the README).
+- A send that fails without proof that nothing left is reported as `denied` ("may have been delivered") and stays `sending`. It is not offered again. Neither the console nor the MCP tools list or close such a row.
+- For an hour after an auto send that was never closed, the same text to the same chat is queued for a human.
+- A send waits at most 30 seconds for the Telegram session or for a flood wait. Past that, an auto send is queued and an approved one stays pending.
+- For a custom `Bridge`: `send_text` must raise `SendNotDelivered` when nothing can have left, and `download_media` raises `MediaUnavailable` for media that can never be fetched.
+- `send_message` refuses, and audits, an empty text, a text over 4096 characters and an unknown non-numeric chat id.
+- The approval console now reads `.env` from the current directory: run on the host with `BRIDGE=telegram`, a release really sends. `--reject` and `--yes` need a queue id.
+- In `.env`, a ` # comment` after a value is no longer part of it, for the console and the login command.
+
+Reading and ingestion:
+
+- The read and drafting tools return an error for an unknown `chat_id`.
+- A message read or search returns at most 200 results, a context radius is at most 50, and a limit of 0 or less returns nothing.
+- A poll leaves messages newer than its start minus 5 seconds for the next one.
+- Each bridge keeps its own cursor. A Telegram store keeps its position; a fake-bridge store replays its scenario once, without duplicate rows.
+- The limit of 500 events per poll is gone, with the `max_events` argument of `TelethonBridge` and `DEFAULT_MAX_EVENTS`.
+- Stored rows are not recomputed. `python -m ingest --reprocess audio` or `image` does it for voice notes and images (images call the API if a key is configured), not for documents or videos.
+
+Drafts:
+
+- `draft_reply`, `analyze_conversation` and `summarize_chat` return an error when the model's answer is cut or refused. A cut answer or caption is retried once with a larger limit, which can cost more.
+
+### Fixed
+
+- One media file that could never be downloaded (over the size cap, deleted, empty) stopped ingestion for every chat.
+- A message arriving during a poll could be skipped, and a long run of service or unsupported messages could hold the cursor back.
+- A store first used with the fake bridge ingested nothing after switching to Telegram.
+- Text sent with a link preview or as a media caption was missing from the message text, so from search and drafts; so was text read in images.
+- One failing transcription or caption blocked the rows behind it.
+- Messages sharing a second could be skipped when paging.
+- Telegram requests had no time limit.
+- An auto send left before anything was written: if the store failed, there was no audit row and no rate-limit count.
+- A message could be sent twice after an error that followed its delivery.
+- A mistyped policy (`"enabled": "false"`, a misspelt rule) dropped the guard and sent the message.
+- Some amounts and codes passed the content rule (`EUR 300`, `300k€`, an IBAN over several lines, "the code is: 604417", a card number followed by its expiry).
+- The approval console cut a long text before a single release, and showed little about the target chat.
+- Drafts, analyses and summaries read the conversation newest first, and a line break in a message could look like another speaker.
+- A cut draft or caption passed for a complete one, and some configurable models were sent request fields they reject.
+- The documented Telegram login failed on Linux once Docker had created `./data` as root.
+- The `shared` dependency is bounded (`>=0.2,<0.3`) so that an unrelated PyPI package of the same name cannot satisfy it.
+- The CI demo step could pass when the demo failed; the `mcp` image lacked `evals/`, which its tests import.
+- The live evals said nothing about runs skipped by `--max-usd`; they now report them and exit non-zero.
+
+### Added
+
+- `python -m ingest --reprocess audio|image`.
+- `before_id` on `list_messages`, to page back without skipping messages.
+
 ## 0.2.0 - 2026-12-12
 
 Everything since 0.1.0 (54 commits). Highlights:
