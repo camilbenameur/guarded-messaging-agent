@@ -22,7 +22,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=9.2.0", "anyio>=4.16.0", "ruff>=0.17.6", "hypothesis>=6.100"]
+dev = ["pytest>=9.2.0", "anyio>=4.16.0", "ruff>=0.17.7", "hypothesis>=6.100"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/mcp_server"]
