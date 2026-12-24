@@ -2,19 +2,28 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import threading
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
-from shared.bridge import BridgeEvent
+from shared.bridge import (
+    BridgeEvent,
+    MediaUnavailable,
+    SendNotDelivered,
+)
 from shared.fake_bridge import UnknownCursorError
 from shared.fake_telethon import FakeChat, FakeMessage, FakeTelegramClient, file_info
 from shared.telethon_bridge import (
     BridgeAuthError,
+    BridgeError,
     BridgeRateLimited,
     TelethonBridge,
     make_event_id,
+    message_to_event,
     parse_event_id,
 )
 
@@ -146,6 +155,28 @@ def test_other_media_become_doc_and_video():
     assert events[0].media_meta["filename"] == "a.pdf"
 
 
+def test_a_text_with_a_link_preview_stays_a_text():
+    types = pytest.importorskip("telethon.tl.types")
+    photo = types.Photo(
+        id=1, access_hash=0, file_reference=b"", date=None, dc_id=1,
+        sizes=[types.PhotoSize(type="x", w=10, h=10, size=1)],
+    )
+    page = types.WebPage(
+        id=1, url="https://example.com", display_url="example.com", hash=0, photo=photo
+    )
+    msg = types.Message(
+        id=3,
+        peer_id=types.PeerUser(42),
+        date=datetime.fromtimestamp(T0, UTC),
+        message="Contract here: https://example.com",
+        media=types.MessageMediaWebPage(webpage=page),
+    )
+    assert msg.photo is photo  # what made it look like an image
+    ev = message_to_event(msg, "42")
+    assert ev is not None
+    assert (ev.modality, ev.text, ev.media_ref) == ("text", msg.message, None)
+
+
 def test_include_channels_flag():
     client = FakeTelegramClient(scenario_chats())
     events = make_bridge(client, include_channels=True)[0].poll(None)
@@ -199,6 +230,38 @@ def test_per_chat_limit_never_skips_a_chats_tail():
     assert seen == [f"b{i}" for i in range(1, 11)] + ["q"]
 
 
+def test_a_full_page_of_skipped_messages_does_not_freeze_polling():
+    skipped = [FakeMessage(i, T0 + i) for i in range(1, 201)]  # dice, polls, joins...
+    busy = FakeChat(1, [*skipped, FakeMessage(201, T0 + 201, "after the run")])
+    quiet = FakeChat(2, [FakeMessage(1, T0, "first"), FakeMessage(2, T0 + 500, "later")])
+    bridge, _ = make_bridge(FakeTelegramClient([busy, quiet]))  # default page: 200
+    first = bridge.poll(None)
+    assert [e.text for e in first] == ["first", "after the run", "later"]
+    assert bridge.poll(first[0].id) == first[1:]
+
+
+def test_a_message_arriving_in_a_chat_already_read_is_not_lost():
+    now = [NOW]
+
+    class MessagesArriveDuringTheScan(FakeTelegramClient):
+        async def iter_messages(self, entity, **kw):
+            if entity == 2 and len(self.chats[2].messages) == 1:
+                self.chats[1].messages.append(FakeMessage(2, now[0] + 1, "into chat 1"))
+                self.chats[2].messages.append(FakeMessage(2, now[0] + 2, "into chat 2"))
+                now[0] += 3
+            async for m in super().iter_messages(entity, **kw):
+                yield m
+
+    client = MessagesArriveDuringTheScan(
+        [FakeChat(1, [FakeMessage(1, T0, "a")]), FakeChat(2, [FakeMessage(1, T0 + 1, "b")])]
+    )
+    bridge = TelethonBridge(1, "h", "x", client_factory=lambda: client, clock=lambda: now[0])
+    first = bridge.poll(None)
+    assert [e.text for e in first] == ["a", "b"]
+    now[0] += 60
+    assert [e.text for e in bridge.poll(first[-1].id)] == ["into chat 1", "into chat 2"]
+
+
 def test_bad_cursor_raises():
     bridge, _ = make_bridge(FakeTelegramClient([]))
     with pytest.raises(UnknownCursorError):
@@ -229,14 +292,45 @@ def test_worker_cursor_persists_across_restart(tmp_path):
     )
 
 
+def _telegram_worker(bridge, store, tmp_path):
+    """The worker as `python -m ingest` builds it with BRIDGE=telegram."""
+    entry = pytest.importorskip("ingest.__main__")
+    return entry.Worker(
+        bridge,
+        store,
+        media_dir=tmp_path / "media",
+        cursor_key=entry.cursor_key_for({"BRIDGE": "telegram"}, store),
+    )
+
+
+def test_worker_ingests_from_a_store_first_used_by_the_fake_bridge(tmp_path):
+    from shared.store import Store
+
+    store = Store(tmp_path / "m.db")
+    store.set_cursor("default", "evt-013")  # what the default fake bridge leaves behind
+    bridge, _ = make_bridge(FakeTelegramClient(scenario_chats()))
+    assert _telegram_worker(bridge, store, tmp_path).run_once() == 5
+
+
+def test_worker_keeps_the_position_of_an_existing_telegram_store(tmp_path):
+    from shared.store import Store
+
+    store = Store(tmp_path / "m.db")
+    bridge, _ = make_bridge(FakeTelegramClient(scenario_chats()))
+    store.set_cursor("default", bridge.poll(None)[-1].id)  # saved before the key was split
+    assert _telegram_worker(bridge, store, tmp_path).run_once() == 0
+
+
 def test_download_media_returns_bytes_and_enforces_cap():
     voice = FakeMessage(2, T0, voice=object(), file=file_info(size=5), payload=b"OggS!")
     huge = FakeMessage(3, T0 + 1, voice=object(), file=file_info(size=10**9), payload=b"x")
     client = FakeTelegramClient([FakeChat(42, [voice, huge])])
     bridge, _ = make_bridge(client, max_media_bytes=1000)
     assert bridge.download_media("42.2") == b"OggS!"
-    with pytest.raises(Exception, match="cap"):
+    with pytest.raises(MediaUnavailable, match="cap"):
         bridge.download_media("42.3")
+    with pytest.raises(MediaUnavailable, match="not found"):
+        bridge.download_media("42.99")
     with pytest.raises(ValueError):
         bridge.download_media("../etc/passwd")
 
@@ -380,3 +474,340 @@ def test_service_chat_env_var_reaches_the_bridge():
     assert build_bridge(env).include_service_chat is False  # type: ignore[union-attr]
     on = build_bridge({**env, "GMA_INGEST_SERVICE_CHAT": "1"})
     assert on.include_service_chat is True  # type: ignore[union-attr]
+
+
+def test_messages_arriving_during_a_poll_are_not_skipped():
+    now = [NOW]
+
+    class ArrivesMidPoll(FakeTelegramClient):
+        """A lands in the first chat after it was read, B in the second before it is."""
+
+        arrived = False
+
+        async def iter_messages(self, entity, **kw):
+            async for m in super().iter_messages(entity, **kw):
+                yield m
+            if entity == 1 and not self.arrived:
+                self.arrived = True
+                self.chats[1].messages.append(FakeMessage(2, NOW + 1, "late A"))
+                self.chats[2].messages.append(FakeMessage(2, NOW + 2, "late B"))
+                now[0] = NOW + 3
+
+    client = ArrivesMidPoll(
+        [
+            FakeChat(1, [FakeMessage(1, NOW - 60, "a")]),
+            FakeChat(2, [FakeMessage(1, NOW - 50, "b")]),
+        ]
+    )
+    bridge = TelethonBridge(1, "h", "x", client_factory=lambda: client, clock=lambda: now[0])
+
+    first = bridge.poll(None)
+    assert [e.text for e in first] == ["a", "b"]
+    now[0] = NOW + 60
+    assert [e.text for e in bridge.poll(first[-1].id)] == ["late A", "late B"]
+
+
+def _drain(bridge: TelethonBridge, polls: int = 10) -> list[str]:
+    seen: list[str] = []
+    cursor = None
+    for _ in range(polls):
+        batch = bridge.poll(cursor)
+        if batch:
+            seen += [e.text for e in batch]
+            cursor = batch[-1].id
+    return seen
+
+
+def _service_messages(count: int) -> list[FakeMessage]:
+    return [FakeMessage(i, T0 + i, action=object()) for i in range(1, count + 1)]
+
+
+def test_a_full_page_of_service_messages_does_not_freeze_the_cursor():
+    noisy = FakeChat(1, [*_service_messages(9), FakeMessage(10, T0 + 10, "after the joins")])
+    quiet = FakeChat(2, [FakeMessage(1, T0 + 100, "q")])
+    bridge, _ = make_bridge(FakeTelegramClient([noisy, quiet]), per_chat_limit=4)
+    assert _drain(bridge) == ["after the joins", "q"]
+
+
+def test_reading_past_pages_of_service_messages_is_paced():
+    noisy = FakeChat(1, [*_service_messages(9), FakeMessage(10, T0 + 10, "after the joins")])
+    bridge, sleeps = make_bridge(FakeTelegramClient([noisy]), per_chat_limit=4)
+    assert [e.text for e in bridge.poll(None)] == ["after the joins"]
+    assert sleeps.calls == [1.0, 1.0]
+
+
+def test_a_chat_holding_only_service_messages_does_not_hold_back_the_others():
+    noisy = FakeChat(1, _service_messages(9))
+    quiet = FakeChat(2, [FakeMessage(1, T0 + 100, "q")])
+    bridge, _ = make_bridge(FakeTelegramClient([noisy, quiet]), per_chat_limit=4)
+    assert _drain(bridge) == ["q"]
+
+
+def test_a_connection_that_fails_half_way_is_closed():
+    class FailsAfterTransport(FakeTelegramClient):
+        async def connect(self) -> None:
+            await super().connect()
+            raise ConnectionError("first request failed")
+
+    client = FailsAfterTransport(scenario_chats())
+    bridge, _ = make_bridge(client)
+    with pytest.raises(ConnectionError):
+        bridge.poll(None)
+    assert not client.connected
+
+
+@pytest.mark.parametrize("silent", ["connect", "is_user_authorized", "iter_dialogs"])
+def test_a_silent_peer_is_given_up_and_disconnected(silent):
+    import asyncio
+
+    client = FakeTelegramClient(scenario_chats())
+
+    async def hang(*args, **kwargs):
+        await asyncio.sleep(30)
+
+    async def hang_dialogs():
+        await asyncio.sleep(30)
+        yield
+
+    if silent == "connect":
+        connect = client.connect
+
+        async def connect_then_hang() -> None:
+            await connect()
+            await hang()
+
+        client.connect = connect_then_hang
+    else:
+        setattr(client, silent, hang_dialogs if silent == "iter_dialogs" else hang)
+    bridge, _ = make_bridge(client, request_timeout=0.05, keep_connected=True)
+
+    with pytest.raises(TimeoutError):
+        bridge.poll(None)
+    assert not client.connected
+
+
+def test_the_time_limit_does_not_cut_a_flood_wait_short():
+    import asyncio
+
+    class SlowSleep(Sleeps):
+        async def __call__(self, seconds: float) -> None:
+            await asyncio.sleep(0.2)
+            await super().__call__(seconds)
+
+    client = FakeTelegramClient(scenario_chats(), flood={"iter_dialogs": [1]})
+    bridge = TelethonBridge(
+        1,
+        "h",
+        "x",
+        client_factory=lambda: client,
+        sleep=SlowSleep(),
+        clock=lambda: NOW,
+        request_timeout=0.1,
+    )
+    assert len(bridge.poll(None)) == 5
+
+
+def test_message_landing_during_a_poll_in_a_chat_already_read_is_not_lost():
+    clock = [NOW]
+
+    class LateMessages(FakeTelegramClient):
+        landed = False
+
+        async def iter_messages(self, entity, **kw):
+            if entity == 2 and not self.landed:  # chat 1 has been read already
+                self.landed = True
+                self.chats[1].messages.append(FakeMessage(2, NOW + 100, "landed in 1"))
+                self.chats[2].messages.append(FakeMessage(2, NOW + 200, "landed in 2"))
+                clock[0] = NOW + 600
+            async for message in super().iter_messages(entity, **kw):
+                yield message
+
+    client = LateMessages(
+        [FakeChat(1, [FakeMessage(1, T0, "one")]), FakeChat(2, [FakeMessage(1, T0 + 1, "two")])]
+    )
+    bridge = TelethonBridge(
+        1, "h", "x", client_factory=lambda: client, clock=lambda: clock[0]
+    )
+
+    first = bridge.poll(None)
+    second = bridge.poll(first[-1].id)
+
+    assert [e.text for e in first + second] == ["one", "two", "landed in 1", "landed in 2"]
+
+
+def test_a_run_of_service_messages_does_not_stall_the_poll():
+    joins = [FakeMessage(i, T0 + i, action=object()) for i in range(1, 6)]
+    group = FakeChat(-1001, joins, is_user=False, is_group=True)
+    alice = FakeChat(42, [FakeMessage(1, T0 + 100, "after the joins")])
+    bridge, _ = make_bridge(FakeTelegramClient([group, alice]), per_chat_limit=4)
+
+    assert [e.text for e in bridge.poll(None)] == ["after the joins"]
+
+
+def test_poll_asks_for_no_pause_between_history_requests():
+    waits = []
+
+    class Recording(FakeTelegramClient):
+        async def iter_messages(self, entity, **kw):
+            waits.append(kw.get("wait_time"))
+            async for message in super().iter_messages(entity, **kw):
+                yield message
+
+    bridge, _ = make_bridge(Recording([FakeChat(42, [FakeMessage(1, T0, "one")])]))
+
+    assert [e.text for e in bridge.poll(None)] == ["one"]
+    assert waits == [0]
+
+
+def test_a_reply_without_the_message_is_an_unknown_outcome():
+    class NoMessage(FakeTelegramClient):
+        async def send_message(self, entity, text, link_preview=True):
+            await super().send_message(entity, text, link_preview)
+
+    client = NoMessage([FakeChat(42, [])])
+    bridge, _ = make_bridge(client)
+
+    with pytest.raises(BridgeError) as raised:
+        bridge.send_text("42", "hello")
+    assert not isinstance(raised.value, SendNotDelivered)  # the gate reads it as unknown
+    assert client.sent == [(42, "hello")]
+
+
+def test_oversized_voice_note_does_not_stall_ingestion(tmp_path):
+    ingest_worker = pytest.importorskip("ingest.worker")
+    from shared.store import Store
+
+    class Stt:
+        def transcribe(self, audio_bytes, media_meta):
+            return ingest_worker.Transcript(text="transcript")
+
+    huge = FakeMessage(2, T0 + 10, voice=object(), file=file_info(size=10**9), payload=b"x")
+    chat = FakeChat(
+        42,
+        [FakeMessage(1, T0, "before", sender_id=42), huge, FakeMessage(3, T0 + 20, "after")],
+    )
+    bridge, _ = make_bridge(FakeTelegramClient([chat]), max_media_bytes=1000)
+    store = Store(tmp_path / "m.db")
+    worker = ingest_worker.Worker(bridge, store, stt=Stt(), media_dir=tmp_path / "media")
+
+    assert worker.run_once() == 3
+    assert worker.run_once() == 0  # the cursor moved past the note
+    note = store.get_message(make_event_id(T0 + 10, "42", 2))
+    assert note["content_text"] == "[voice note: too large]" and note["media_path"] is None
+    assert note["processed"] == 1
+    assert store.get_message(make_event_id(T0 + 20, "42", 3))["content_text"] == "after"
+
+    worker.reprocess("audio")  # puts the row back to pending: there is still nothing to read
+    assert worker.process_pending() == 0
+
+
+def test_skipped_messages_do_not_fill_the_per_chat_limit():
+    service = [FakeMessage(i, T0 + i, action=object()) for i in range(2, 7)]
+    chats = [
+        FakeChat(42, [FakeMessage(1, T0, "before"), *service, FakeMessage(7, T0 + 10, "after")]),
+        FakeChat(43, [FakeMessage(1, T0 + 20, "elsewhere")]),
+    ]
+    bridge, _ = make_bridge(FakeTelegramClient(chats), per_chat_limit=3)
+
+    events = bridge.poll(None)
+
+    assert [e.text for e in events] == ["before", "after", "elsewhere"]
+    assert bridge.poll(events[-1].id) == []
+
+
+def test_reading_a_chat_asks_for_no_pause_between_requests():
+    client = FakeTelegramClient(scenario_chats())
+    bridge, _ = make_bridge(client)
+
+    bridge.poll(None)
+
+    # None would make Telethon sleep 1 s per chat, since the iterator has no limit.
+    assert client.wait_times and set(client.wait_times) == {0}
+
+
+def test_a_disconnect_error_after_delivery_does_not_fail_the_send():
+    class BrokenDisconnect(FakeTelegramClient):
+        async def disconnect(self) -> None:
+            await super().disconnect()
+            raise OSError("session file is locked")
+
+    client = BrokenDisconnect(scenario_chats())
+    bridge, _ = make_bridge(client)
+
+    # An error here would keep the row pending, and approving it again sends twice.
+    assert parse_event_id(bridge.send_text("42", "hello"))[1] == "42"
+    assert client.sent == [(42, "hello")]
+
+
+def test_the_session_lock_keeps_a_second_bridge_out(tmp_path):
+    pytest.importorskip("fcntl")  # no lock on Windows
+    session = tmp_path / "gma.session"
+    session.touch()
+    holding, release, second_in = threading.Event(), threading.Event(), threading.Event()
+
+    class Holder(FakeTelegramClient):
+        async def is_user_authorized(self) -> bool:
+            holding.set()
+            await asyncio.to_thread(release.wait, 30)
+            return True
+
+    class Second(FakeTelegramClient):
+        async def connect(self) -> None:
+            second_in.set()
+            await super().connect()
+
+    def poll_in_background(client: FakeTelegramClient) -> threading.Thread:
+        # No client_factory: that is what turns the lock on, as in production.
+        bridge = TelethonBridge(1, "hash", session)
+        bridge._make_client = lambda: client
+        thread = threading.Thread(target=bridge.poll, args=(None,), daemon=True)
+        thread.start()
+        return thread
+
+    first = poll_in_background(Holder([]))
+    try:
+        assert holding.wait(30)
+        second = poll_in_background(Second([]))
+        assert not second_in.wait(0.3), "second bridge connected while the first held the session"
+    finally:
+        release.set()
+    assert second_in.wait(30)  # released: the wait was the lock, not a hang
+    first.join(30)
+    second.join(30)
+
+
+def test_backfill_returns_everything_it_listed_in_one_poll():
+    """Events cut from a batch would be listed again by every following poll."""
+    chats = [
+        FakeChat(c, [FakeMessage(i, T0 + i, f"{c}-{i}") for i in range(1, 201)])
+        for c in (1, 2, 3)
+    ]
+    client = FakeTelegramClient(chats)
+    bridge, _ = make_bridge(client, per_chat_limit=1000)
+    events = bridge.poll(None)
+    assert len(events) == 600
+    assert bridge.poll(events[-1].id) == []
+
+
+def test_a_message_arriving_during_a_poll_is_not_jumped_over():
+    now = [NOW]
+
+    class ArrivesMidPoll(FakeTelegramClient):
+        """One message lands in chat 1 once it is read, a later one in chat 2 before it is."""
+
+        async def iter_messages(self, entity, **kw):
+            if entity == 2 and now[0] == NOW:
+                self.chats[1].messages.append(FakeMessage(2, NOW + 1, "into chat 1"))
+                self.chats[2].messages.append(FakeMessage(2, NOW + 2, "into chat 2"))
+                now[0] = NOW + 3
+            async for m in super().iter_messages(entity, **kw):
+                yield m
+
+    client = ArrivesMidPoll(
+        [FakeChat(1, [FakeMessage(1, T0, "a")]), FakeChat(2, [FakeMessage(1, T0 + 1, "b")])]
+    )
+    bridge = TelethonBridge(1, "h", "x", client_factory=lambda: client, clock=lambda: now[0])
+    first = bridge.poll(None)
+    assert [e.text for e in first] == ["a", "b"]
+    now[0] = NOW + 60
+    assert [e.text for e in bridge.poll(first[-1].id)] == ["into chat 1", "into chat 2"]

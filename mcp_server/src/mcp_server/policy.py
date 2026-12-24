@@ -9,9 +9,7 @@ stored on the chat row (`shared.store.Store.get_policy`/`set_policy`):
       "auto_reply": {
         "enabled": false,
         "allow_when": {
-          "sender_in": [123456789, "@alice"],
-          "intent_in": ["logistique", "confirmation_rdv"],
-          "confidence_min": 0.85,
+          "sender_in": ["123456789"],       # chat ids, not @usernames
           "business_hours_only": true
         },
         "never_when": {
@@ -22,6 +20,10 @@ stored on the chat row (`shared.store.Store.get_policy`/`set_policy`):
       },
       "rate_limit": { "max_auto_per_hour": 3 }
     }
+
+`allow_when` also reads `intent_in` (a list of intents) and `confidence_min` (a
+number). Nothing supplies an intent or a confidence to the `send_message` tool
+today, so a policy that sets either of them queues every send.
 
 `evaluate(policy, context)` maps a send request onto one of three outcomes:
 
@@ -36,7 +38,8 @@ stored on the chat row (`shared.store.Store.get_policy`/`set_policy`):
   any condition (auto-send only if every policy condition holds, otherwise
   the approval queue).
 - ``deny`` — hard refusal, reserved for fail-closed situations (an
-  unrecognized/malformed policy). The global kill switch also denies, but at
+  unrecognized/malformed policy; in auto mode that includes any unknown key or
+  wrongly typed value). The global kill switch also denies, but at
   the gate level (`mcp_server.gate`), before evaluation.
 
 Everything here is pure and deterministic: the clock, rate-limit counters,
@@ -114,29 +117,36 @@ class SendContext:
 # a bare number) are pinned as strict xfails in tests/test_policy_bypass.py.
 
 # IBAN candidate: two letters + two check digits + 11-30 more alphanumerics,
-# separators (space, dash, dot) allowed between any two characters. Matched
+# separators (space, dash, dot, slash) allowed between any two characters. Matched
 # case-insensitively; `_looks_like_iban` then requires enough digits so that
 # ordinary words ("de12 rendez-vous demain") do not qualify.
 _IBAN_RE = re.compile(
-    r"(?<![A-Za-z0-9])[A-Za-z]{2}\d{2}(?:[ .-]?[A-Za-z0-9]){11,30}(?![A-Za-z0-9])"
+    r"(?<![A-Za-z0-9])[A-Za-z]{2}\d{2}(?:[ ./-]?[A-Za-z0-9]){11,30}(?![A-Za-z0-9])"
 )
 _IBAN_MIN_DIGITS = 8
-# Separators between digits (space, dash, dot, underscore) are dropped before
-# the card check, so "4970.1012-3456 7890" counts as one digit run.
-_DIGIT_SEPARATOR_RE = re.compile(r"(?<=\d)[ .\-_]{1,3}(?=\d)")
-# Card-shaped: 13-19 digits once separators are collapsed. Phone numbers
+# Card-shaped: 13-19 digits, with up to three separators (space, dash, dot,
+# underscore) between two of them. Digits after the 19th do not hide the match,
+# so an expiry or CVC written after a card number does not either. Phone numbers
 # (~10-12 digits) and dates stay below the threshold.
-_CARD_RE = re.compile(r"(?<![\dA-Za-z])\d{13,19}(?![\dA-Za-z])")
-# Currency amounts: symbol-adjacent digits, a currency code, or a currency
-# word / slang ("300 balles") after a number.
+_CARD_RE = re.compile(r"(?<![\dA-Za-z])\d(?:[ .\-_]{0,3}\d){12,18}(?![\dA-Za-z])")
+# Currency amounts: a symbol or currency code next to digits, or a currency code,
+# word or slang ("300 balles") after a number, possibly behind a multiplier
+# ("5k EUR", "2 million euros", "300k€").
+_CURRENCY_WORDS = r"(?:EUR|USD|GBP|CHF|euros?|dollars?|francs?|bucks?|pounds?|balles?)\b"
 _AMOUNT_RE = re.compile(
     r"(?:[€$£]\s?\d|\d\s?[€$£]"
-    r"|\b\d+(?:[.,]\d+)?\s?(?:EUR|USD|GBP|CHF|euros?|dollars?|bucks?|pounds?|balles?)\b)",
+    r"|\b(?:EUR|USD|GBP|CHF)\s?\d"
+    rf"|\d\s?(?:k|m|thousand|millions?)\s?(?:[€$£]|{_CURRENCY_WORDS})"
+    rf"|\b\d+(?:[.,]\d+)?\s?{_CURRENCY_WORDS})",
     re.IGNORECASE,
 )
-# A "code" followed by a short number, with an optional ":" / "is" / "=" between
-# ("code: 604417", "code 1234", "code is 998877").
-_CODE_NUMBER_RE = re.compile(r"\bcode\b\s*(?:[:=#-]|is|est)?\s*\d{4,8}\b")
+# A "code" or "PIN" followed by a short number, with an optional ":" / "is" / "="
+# (or both) between, the digits possibly grouped ("code: 604417",
+# "code is: 998877", "PIN 4821", "code 604 417", "code is 12.34").
+_CODE_NUMBER_RE = re.compile(
+    r"\b(?:code|pin)\b\s*(?:(?:[:=#-]|is|est)\s*){0,2}"
+    r"(?:\d(?:[ -]?\d){3,7}|\d{2,4}[ .\-]\d{2,4})\b"
+)
 _CREDENTIAL_KEYWORDS: tuple[str, ...] = (
     "iban",
     "password",
@@ -159,6 +169,8 @@ _CREDENTIAL_KEYWORDS: tuple[str, ...] = (
     "rib",
     "api key",
     "api_key",
+    "api-key",
+    "apikey",
     "secret key",
     "private key",
     "seed phrase",
@@ -207,10 +219,18 @@ def contains_money_or_credentials(text: str) -> str | None:
     toward over-matching — a false positive costs one human approval, a
     false negative leaks money/credentials on auto-pilot.
     """
-    text = normalize(text)
+    written = normalize(text)
+    # Also read it as one line, so a number or a keyword spread over lines or
+    # spaces is still one. As written comes first: joining alone would glue a
+    # card number to the expiry date or the phone number on the next line.
+    return _match_content(written) or _match_content(" ".join(written.split()))
+
+
+def _match_content(text: str) -> str | None:
+    """The content rules, on one reading of the normalised text."""
     if _looks_like_iban(text):
         return "IBAN-shaped account number"
-    if _CARD_RE.search(_DIGIT_SEPARATOR_RE.sub("", text)):
+    if _CARD_RE.search(text):
         return "card-shaped digit sequence"
     if _AMOUNT_RE.search(text):
         return "currency amount"
@@ -221,6 +241,53 @@ def contains_money_or_credentials(text: str) -> str | None:
             return f"credential/finance keyword {keyword!r}"
     if _CREDENTIAL_WORDS_RE.search(text):
         return "credential abbreviation"
+    return None
+
+
+# -- strict shape of an auto policy ---------------------------------------------
+
+# Every rule is opt-in per key, so a mistyped key or value would silently drop a
+# guard. An auto policy may hold only these keys, with these types. A block or a
+# true/false switch set to `None` is malformed, never "rule off"; a `None` value
+# (list or number) counts as absent.
+_AUTO_POLICY_SHAPE: dict[str, Any] = {
+    "mode": str,
+    "auto_reply": {
+        "enabled": bool,
+        "allow_when": {
+            "sender_in": list,
+            "intent_in": list,
+            "confidence_min": (int, float),
+            "business_hours_only": bool,
+        },
+        "never_when": {
+            "contains_money_or_credentials": bool,
+            "is_group": bool,
+            "first_message_from_contact": bool,
+        },
+    },
+    "rate_limit": {"max_auto_per_hour": int},
+}
+
+
+def _shape_problem(value: Any, shape: Any, path: str = "") -> str | None:
+    """First unknown key or wrongly typed value in `value`, or None."""
+    if isinstance(shape, dict):
+        if not isinstance(value, dict):
+            return f"{path} must be an object"
+        for key, item in value.items():
+            where = f"{path}.{key}" if path else str(key)
+            if key not in shape:
+                return f"unknown key {where!r}"
+            expected = shape[key]
+            if item is not None or expected is bool or isinstance(expected, dict):
+                problem = _shape_problem(item, shape[key], where)
+                if problem is not None:
+                    return problem
+        return None
+    # bool is a subclass of int: `true` is not a number here.
+    if not isinstance(value, shape) or (isinstance(value, bool) and shape is not bool):
+        return f"{path} has the wrong type ({type(value).__name__})"
     return None
 
 
@@ -266,6 +333,9 @@ def _evaluate(policy: Any, context: SendContext) -> Decision:
         return Decision("queue", "policy mode is assisted — every send requires human approval")
 
     # mode == MODE_AUTO (auto-validated): auto only if *all* conditions hold.
+    problem = _shape_problem(policy, _AUTO_POLICY_SHAPE)
+    if problem is not None:
+        return Decision("deny", f"malformed policy: {problem} — failing closed")
     auto_reply = policy.get("auto_reply") or {}
     if not auto_reply.get("enabled", False):
         return Decision("queue", "auto_reply.enabled is false — queued for human approval")

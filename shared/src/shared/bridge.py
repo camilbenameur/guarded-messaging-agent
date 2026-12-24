@@ -7,7 +7,7 @@ depend on it, so extend it with care.
 Implementations:
 - `FakeBridge` (`shared.fake_bridge`) — fixture replay, used by every
   test suite in this repo.
-- `TelethonBridge` — real Telegram transport (not implemented yet).
+- `TelethonBridge` (`shared.telethon_bridge`) — real Telegram transport.
 
 `send_text` is only ever called from the gated send path (`mcp_server.gate`); nothing else
 in this codebase should import it directly.
@@ -36,6 +36,23 @@ class BridgeEvent:
     # transport does not know. The ingest worker stores it on the chat row, and the
     # send gate's `never_when.is_group` rule reads it from there.
     is_group: bool | None = None
+
+
+class MediaUnavailable(Exception):
+    """`download_media` raises this when the media can never be fetched (too large,
+    message deleted, nothing attached). Any other error is worth a retry.
+    `reason` is a short text the ingest worker stores in place of the content.
+    """
+
+    def __init__(self, reason: str, message: str | None = None) -> None:
+        super().__init__(message or reason)
+        self.reason = reason
+
+
+class SendNotDelivered(Exception):
+    """`send_text` raises this when nothing can have left. The send gate reads any
+    other error as possibly delivered and never sends that message again.
+    """
 
 
 class Bridge(Protocol):

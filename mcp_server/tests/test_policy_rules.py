@@ -36,6 +36,8 @@ KEYWORDS = [
     "rib",
     "api key",
     "api_key",
+    "api-key",
+    "apikey",
     "secret key",
     "private key",
     "seed phrase",

@@ -10,6 +10,8 @@ COPY mcp_server/ ./mcp_server/
 # ../shared/tests, which needs these to exist relative to /app (mirrors the
 # same fix in ingest/Dockerfile).
 COPY tests/ ./tests/
+# The red-team tests and the eval-script tests import the eval code.
+COPY evals/ ./evals/
 
 RUN pip install --no-cache-dir -e ./shared \
     && pip install --no-cache-dir -e "./mcp_server[dev]"

@@ -256,7 +256,14 @@ def test_malformed_policies_fail_closed(tmp_path: Path, policy: Any, text: str, 
             "autovalidé",
             "autovalide",
         }
-        assert isinstance(policy["auto_reply"], dict) and policy["auto_reply"].get("enabled")
+        auto_reply = policy["auto_reply"]
+        assert isinstance(auto_reply, dict) and auto_reply.get("enabled") is True
+        for section in (
+            auto_reply.get("never_when"),
+            auto_reply.get("allow_when"),
+            policy.get("rate_limit"),
+        ):
+            assert section is None or isinstance(section, dict)
 
 
 @SETTINGS

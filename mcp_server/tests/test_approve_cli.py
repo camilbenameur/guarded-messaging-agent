@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 from shared.bridge_factory import BridgeConfigError
 from shared.fake_bridge import FakeBridge
-from shared.store import Store
+from shared.store import Message, Store
 
 from mcp_server import approve
 from mcp_server.approve import main, sanitize
@@ -20,6 +20,14 @@ from mcp_server.gate import KILL_SWITCH_ENV, SendGate
 
 SCENARIO = Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "scenario.json"
 CHAT = "chat_alice"
+
+
+@pytest.fixture(autouse=True)
+def _no_developer_dotenv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`main()` loads `.env` from the current directory: keep a real one (API
+    key, Telegram credentials) out of the test process.
+    """
+    monkeypatch.chdir(tmp_path)
 
 
 @pytest.fixture
@@ -56,6 +64,28 @@ def test_list_shows_the_pending_send(store: Store, bridge: FakeBridge, capsys) -
     out = capsys.readouterr().out
     assert f"[{queue_id}]" in out and "see you at noon" in out and 'name="Alice"' in out
     assert bridge.outbox == []
+
+
+def test_list_says_how_many_pending_sends_it_does_not_show(
+    store: Store, bridge: FakeBridge, capsys
+) -> None:
+    for i in range(52):
+        _queue(store, text=f"message {i}")
+    assert main(["--list"]) == 0
+    out = capsys.readouterr().out
+    assert "message 49" in out and "message 50" not in out
+    assert "2 newer pending send(s) not shown" in out
+
+
+@pytest.mark.parametrize("flag", ["--reject", "--yes"])
+def test_an_action_without_a_queue_id_is_a_usage_error(
+    store: Store, bridge: FakeBridge, flag: str
+) -> None:
+    _queue(store)
+    with pytest.raises(SystemExit) as exit_info:
+        main([flag])
+    assert exit_info.value.code == 2
+    assert bridge.outbox == [] and len(store.list_queued_sends()) == 1
 
 
 def test_approve_with_yes_sends_once_and_exits_zero(
@@ -124,6 +154,31 @@ def test_kill_switch_refuses_a_release(
     assert bridge.outbox == []
 
 
+# -- host run ---------------------------------------------------------------------
+
+
+def test_store_path_comes_from_dotenv_in_the_current_directory(
+    store: Store, bridge: FakeBridge, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    _queue(store)
+    (tmp_path / ".env").write_text(f"STORE_DB_PATH={store.db_path}\n", encoding="utf-8")
+    monkeypatch.delenv("STORE_DB_PATH")  # the fixture's value is restored afterwards
+    assert main(["--list"]) == 0
+    assert "see you at noon" in capsys.readouterr().out
+
+
+def test_a_store_you_cannot_open_names_the_variable(
+    store: Store, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    def refuse(path: str) -> None:
+        raise PermissionError(13, "Permission denied", "/store")
+
+    monkeypatch.setattr(approve, "Store", refuse)
+    assert main(["--list"]) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("error: ") and "Fix: " in err and "STORE_DB_PATH" in err
+
+
 # -- confirmation -----------------------------------------------------------------
 
 
@@ -186,6 +241,17 @@ def test_release_preview_is_escaped_too(
     assert "\x1b" not in out and len([x for x in out.splitlines() if x.startswith("[")]) == 1
 
 
+def test_release_preview_shows_the_whole_text_however_long(
+    store: Store, bridge: FakeBridge, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True, raising=False)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "n")
+    queue_id = _queue(store, "x" * 5000 + " and one last thing")
+    assert main([str(queue_id)]) == 1
+    out = capsys.readouterr().out
+    assert "and one last thing" in out and "more characters" not in out
+
+
 def test_untrusted_chat_id_and_reason_are_escaped(store: Store, capsys) -> None:
     store.enqueue_send("c\x1b[2J\n[7] chat=x", "hi", reason="r\nline2", ts=1)
     assert main(["--list"]) == 0
@@ -213,3 +279,55 @@ def test_sanitize(raw: str, expected: str) -> None:
 def test_sanitize_truncates_and_says_so() -> None:
     out = sanitize("x" * 30, limit=10)
     assert out.startswith("x" * 10) and "+20 more" in out
+
+
+# -- the approver can tell who the recipient is -----------------------------------
+
+
+def _message(msg_id: str, ts: int, direction: str, text: str, chat: str) -> Message:
+    return Message(
+        id=msg_id,
+        chat_id=chat,
+        sender_id="peer",
+        ts=ts,
+        direction=direction,  # type: ignore[arg-type]
+        modality="text",
+        content_text=text,
+        processed=1,
+    )
+
+
+def test_entry_shows_the_group_flag_and_the_last_incoming_message(
+    store: Store, bridge: FakeBridge, capsys
+) -> None:
+    store.upsert_chat("-1001", is_group=True)  # as the real bridge stores it: no name
+    store.upsert_message(_message("a", 1, "in", "older", "-1001"))
+    store.upsert_message(_message("b", 2, "in", "who brings the\ncake? \x1b[2J", "-1001"))
+    store.upsert_message(_message("c", 3, "out", "my own note", "-1001"))
+    _queue(store, "me", chat="-1001")
+
+    assert main(["--list"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 3
+    assert 'chat="-1001" group=yes' in lines[0]
+    assert lines[1].strip() == 'last incoming: "who brings the\\ncake? \\x1b[2J"'
+    assert lines[2].strip() == 'text: "me"'
+
+
+def test_entry_for_a_chat_the_store_does_not_know_says_so(
+    store: Store, bridge: FakeBridge, capsys
+) -> None:
+    _queue(store, chat="999")
+    assert main(["--list"]) == 0
+    assert 'chat="999" UNKNOWN CHAT' in capsys.readouterr().out
+
+
+def test_release_preview_shows_everything_that_will_be_sent(
+    store: Store, bridge: FakeBridge, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True, raising=False)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "n")
+    queue_id = _queue(store, "x" * 4085 + " THE-TAIL")
+    assert main([str(queue_id)]) == 1
+    out = capsys.readouterr().out
+    assert "THE-TAIL" in out and "more characters" not in out

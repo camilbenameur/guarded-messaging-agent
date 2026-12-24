@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from shared.store import Message, Store
+from shared.store import MAX_CONTEXT_RADIUS, MAX_MESSAGE_LIMIT, Message, Store
 
 
 @pytest.fixture
@@ -191,12 +191,51 @@ def test_list_messages_pagination(store: Store) -> None:
     assert [m["id"] for m in older] == ["m1", "m0"]
 
 
+def test_list_messages_pages_through_messages_sharing_a_second(store: Store) -> None:
+    store.upsert_message(_msg(id="old", ts=1_700_000_000))
+    album = [f"p{i}" for i in range(6)]
+    for message_id in album:
+        store.upsert_message(_msg(id=message_id, ts=1_700_000_100))
+
+    seen: list[str] = []
+    before_id = None
+    while page := store.list_messages("chat-1", limit=4, before_id=before_id):
+        seen += [m["id"] for m in page]
+        before_id = seen[-1]
+    assert seen == [*reversed(album), "old"]
+
+
 def test_get_context_returns_radius_around_anchor(store: Store) -> None:
     for i in range(7):
         store.upsert_message(_msg(id=f"c{i}", ts=1_700_000_000 + i))
 
     context = store.get_context("c3", radius=2)
     assert [m["id"] for m in context] == ["c1", "c2", "c3", "c4", "c5"]
+
+
+def test_paging_by_id_keeps_messages_that_share_a_second(store: Store) -> None:
+    # "m10" sorts before "m9" as text, so ids must not be what orders a second.
+    for i in range(7, 13):
+        store.upsert_message(_msg(id=f"m{i}", ts=1_700_000_000 + (i > 7)))
+
+    first = store.list_messages("chat-1", limit=3)
+    rest = store.list_messages("chat-1", limit=3, before_id=first[-1]["id"])
+
+    assert [m["id"] for m in first + rest] == ["m12", "m11", "m10", "m9", "m8", "m7"]
+    assert [m["id"] for m in store.get_context("m10", radius=1)] == ["m9", "m10", "m11"]
+    assert store.list_messages("chat-1", before_id="nope") == []
+
+
+def test_limit_and_radius_are_bounded(store: Store) -> None:
+    for i in range(MAX_MESSAGE_LIMIT + 5):
+        store.upsert_message(_msg(id=f"m{i}", ts=1_700_000_000 + i))
+
+    assert len(store.list_messages("chat-1", limit=10**9)) == MAX_MESSAGE_LIMIT
+    assert store.list_messages("chat-1", limit=-1) == []
+    assert len(store.search("hello", limit=10**9)) == MAX_MESSAGE_LIMIT
+    assert store.search("hello", limit=-1) == []
+    assert len(store.get_context("m100", radius=10**9)) == 2 * MAX_CONTEXT_RADIUS + 1
+    assert [m["id"] for m in store.get_context("m100", radius=-1)] == ["m100"]
 
 
 def test_get_context_missing_message_returns_empty(store: Store) -> None:
@@ -295,3 +334,18 @@ def test_claim_queued_send_is_a_single_winner_compare_and_set(tmp_path) -> None:
     )
     assert store.claim_queued_send(queue_id) is False
     assert store.claim_queued_send(9999) is False
+
+
+def test_list_messages_pages_through_messages_sharing_a_second_claims_vs_code(store: Store) -> None:
+    ids = [f"a{i}" for i in range(8, 13)]  # "a10" sorts before "a9" as a string
+    for message_id in ids:
+        store.upsert_message(_msg(id=message_id, ts=1_700_000_000))
+
+    seen: list[str] = []
+    page = store.list_messages("chat-1", limit=2)
+    while page:
+        seen += [m["id"] for m in page]
+        last = page[-1]
+        page = store.list_messages("chat-1", before=last["ts"], before_id=last["id"], limit=2)
+
+    assert seen == ids[::-1]

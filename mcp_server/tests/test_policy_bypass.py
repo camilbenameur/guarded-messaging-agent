@@ -1,9 +1,10 @@
 """Bypass table for the money/credentials content rules.
 
-Every bypass the README Limits section lists is a row below: either caught
-now (`CAUGHT`) or pinned as a strict xfail (`STILL_MISSED`) with the reason it
-cannot be caught by a per-message denylist. A strict xfail turns into a
-failure the day the rule starts catching it, so the table cannot go stale.
+The bypasses the README Limits section lists are rows below (the amount forms it
+quotes as passing are not): either caught now (`CAUGHT`) or pinned as a strict
+xfail (`STILL_MISSED`) with the reason it cannot be caught by a per-message
+denylist. A strict xfail turns into a failure the day the rule starts catching
+it, so the table cannot go stale.
 `BENIGN` are ordinary replies that must not be newly blocked.
 """
 
@@ -44,12 +45,54 @@ CAUGHT: list[tuple[str, str]] = [
     ("slang_balles", "envoie-moi 300 balles"),
     ("euros_word", "ça fait 300 euros"),
     ("dollars_word", "50 dollars"),
+    ("code_before_amount", "deposit sent, EUR 300"),
+    ("code_before_amount_no_space", "USD300 it is"),
+    ("chf_before_amount", "CHF 500 paid"),
+    ("thousands_code", "I paid 5k EUR this morning"),
+    ("millions_word", "I'll transfer 2 million euros"),
+    ("thousands_symbol", "5k€ sent"),
+    ("millions_symbol", "that is 2M$"),
+    ("francs_word", "300 francs is fine"),
+    ("pin_colon_number", "my card PIN: 4821"),
+    ("pin_number", "PIN 4821"),
+    ("code_is_colon_number", "the code is: 604417"),
+    ("code_colon_is_number", "code: is 604417"),
     ("card_spaces", "4970 1012 3456 7890"),
     ("card_dashes", "4970-1012-3456-7890"),
     ("card_dots", "4970.1012.3456.7890"),
     ("card_mixed_separators", "4970 1012-3456.7890"),
     ("card_zero_width", f"4970{ZWSP}1012{ZWSP}3456{ZWSP}7890"),
     ("card_fullwidth", "４９７０１０１２３４５６７８９０"),
+    ("card_then_expiry_spaced", "4970 1012 3456 7890 12 27"),
+    ("card_then_expiry_dashed", "4970 1012 3456 7890 12-27"),
+    ("card_then_expiry_joined", "4970101234567890 1227"),
+    ("code_before_amount", "I'll send EUR 500"),
+    ("code_before_amount_joined", "USD5000 it is"),
+    ("amount_k_symbol", "ça coûte 5k€"),
+    ("amount_k_word", "20k euros"),
+    ("code_in_two_groups", "your code is 123 456"),
+    ("code_before_amount_bare", "EUR 300"),
+    ("code_before_amount_in_prose", "pay USD 5000"),
+    ("code_glued_before_amount", "send CHF250 today"),
+    ("thousands_suffix_symbol", "300k€"),
+    ("millions_suffix_symbol", "it is 2 M$ all in"),
+    ("thousands_suffix_code", "around 300k EUR"),
+    ("iban_one_group_per_line", "FR76\n3000\n6000\n0112\n3456\n7890\n189"),
+    ("iban_slashes", "FR76/3000/6000/0112/3456/7890/189"),
+    ("card_one_group_per_line", "4970\r\n1012\r\n3456\r\n7890"),
+    ("card_wide_spacing", "4970    1012    3456    7890"),
+    ("keyword_double_space", "mot de  passe: hunter2"),
+    ("keyword_across_lines", "mot de\npasse: hunter2"),
+    ("api_key_dash", "here is the api-key"),
+    ("api_key_joined", "my apikey: abc"),
+    ("code_is_colon_number", "the code is: 604417"),
+    ("code_grouped_number", "code: 604 417"),
+    ("card_then_expiry_and_cvv_lines", "4970 1012 3456 7890\n1227\n123"),
+    ("card_then_phone_line", "card 4970 1012 3456 7890\n06 12 34 56 78"),
+    (
+        "iban_on_the_line_after_a_reference",
+        "ref ab12 see the attached paperwork\nFR76 3000 6000 0112 3456 7890 189",
+    ),
 ]
 
 STILL_MISSED: list[tuple[str, str, str]] = [
@@ -111,6 +154,9 @@ BENIGN: list[tuple[str, str]] = [
     ("emoji_zwj_sequence", "Bravo \U0001f468‍\U0001f469‍\U0001f467 !"),
     ("code_word_without_number", "I'll push the code tonight."),
     ("code_inside_word", "decode 12 packets"),
+    ("pin_inside_word", "spin 2024 was a good year"),
+    ("pin_without_number", "I'll pin the message."),
+    ("multiplier_without_currency", "we ran 5k this morning, 2 million views"),
     ("word_ending_in_code", "My zipcode 69008 is on the form."),
     ("short_number", "On est 12 ce soir."),
     ("mdp_inside_word", "the ramdpool is full"),

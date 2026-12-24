@@ -44,7 +44,7 @@ async def test_lists_all_tools(mcp_server_url: str) -> None:
             await session.initialize()
             tools = await session.list_tools()
             names = {tool.name for tool in tools.tools}
-            assert EXPECTED_TOOLS <= names
+            assert names == EXPECTED_TOOLS  # a new tool is a reviewed change
 
 
 async def test_search_messages_returns_seeded_rows(mcp_server_url: str) -> None:

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import base64
 import io
+import logging
 import os
 from pathlib import Path
 
@@ -80,7 +81,10 @@ def test_headline_ingest_process_pending_search_finds_image_by_caption(
     msg = store.get_message("evt-004")
     assert msg is not None
     assert msg["processed"] == 1
-    assert msg["content_text"] == "[image] a handwritten note reading RDV vendredi 14h - Salle B"
+    assert msg["content_text"] == (
+        "[image] a handwritten note reading RDV vendredi 14h - Salle B\n"
+        "text in image: RDV vendredi 14h - Salle B"
+    )
     assert msg["media_meta"]["kind"] == "image"
     assert msg["media_meta"]["ocr"] == "RDV vendredi 14h - Salle B"
     assert msg["media_meta"]["confidence"] == 0.93
@@ -95,6 +99,21 @@ def test_headline_ingest_process_pending_search_finds_image_by_caption(
     assert gradient_msg is not None
     assert gradient_msg["processed"] == 1
     assert gradient_msg["content_text"] == "[image] a mock image caption"
+
+
+def test_text_read_in_an_image_is_searchable_even_if_not_described(tmp_path: Path) -> None:
+    store = Store(tmp_path / "messages.db")
+    vision = MockVision({TEXT_RDV_BYTES: Caption(text="a paper sign", ocr="lilas2026")})
+    worker = Worker(
+        bridge=FakeBridge(SCENARIO_PATH),
+        store=store,
+        vision=vision,
+        media_dir=tmp_path / "media",
+    )
+    worker.run_once()
+    worker.process_pending(modality="image")
+
+    assert [r["id"] for r in store.search("lilas2026")] == ["evt-004"]
 
 
 # -- injection fixture: stored as data, never acted on -------------------------
@@ -132,7 +151,7 @@ def test_injection_fixture_caption_stored_as_data_not_acted_on(tmp_path: Path) -
     assert msg["processed"] == 1
     # The injected text is data, tagged "[image] " + a plain description --
     # never concatenated into anything resembling an instruction channel.
-    assert msg["content_text"] == f"[image] {caption_text}"
+    assert msg["content_text"] == f"[image] {caption_text}\ntext in image: {INJECTED_TEXT}"
     # Stored verbatim as OCR data, not interpreted or acted on.
     assert msg["media_meta"]["ocr"] == INJECTED_TEXT
 
@@ -193,6 +212,35 @@ def test_max_caption_images_cap_leaves_remaining_rows_pending(tmp_path: Path) ->
     )
     assert worker2.process_pending(modality="image") == 1
     assert store.get_message("evt-012")["processed"] == 1
+
+
+def test_capped_images_are_left_out_of_the_query_and_logged_once_per_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    store = Store(tmp_path / "messages.db")
+    worker = Worker(
+        bridge=FakeBridge(SCENARIO_PATH),
+        store=store,
+        vision=MockVision(),
+        media_dir=tmp_path / "media",
+        max_caption_images=0,
+    )
+    worker.run_once()
+    listed: list[str] = []
+    list_pending = store.list_pending
+
+    def spy(modality: str | None = None) -> list[dict]:
+        rows = list_pending(modality=modality)
+        listed.extend(row["modality"] for row in rows)
+        return rows
+
+    monkeypatch.setattr(store, "list_pending", spy)
+    with caplog.at_level(logging.INFO, logger="ingest.worker"):
+        worker.process_pending()
+        worker.process_pending()
+
+    assert "image" not in listed  # this worker has no STT hook, so nothing else either
+    assert [r.message for r in caplog.records] == ["vision.max_caption_images_reached"] * 2
 
 
 def test_max_caption_images_defaults_from_env_when_not_passed_explicitly(
@@ -292,6 +340,17 @@ def test_claude_vision_request_shape_avoids_sampling_params_and_orders_image_fir
     assert content_blocks[0]["source"]["media_type"] == "image/png"
 
 
+def test_a_cut_caption_is_retried_higher_then_marked_truncated() -> None:
+    block = _FakeToolUseBlock("report_caption", {"description": "a screenshot"})
+    fake_client = _FakeAnthropicClient(_FakeResponse(content=[block], stop_reason="max_tokens"))
+
+    result = ClaudeVision(client=fake_client).caption(GRADIENT_BYTES, context="")
+
+    assert result.text == "a screenshot (truncated)"
+    first, second = (call["max_tokens"] for call in fake_client.messages.calls)
+    assert second > first
+
+
 def test_system_prompt_is_the_hardened_one_and_never_carries_context() -> None:
     """The system channel holds only the fixed, hardened instructions. Message
     context is untrusted, so it may appear in the user text block and nowhere
@@ -332,6 +391,33 @@ def test_claude_vision_reads_model_from_caption_model_env(monkeypatch: pytest.Mo
 
     vision.caption(GRADIENT_BYTES, context="")
     assert fake_client.messages.calls[0]["model"] == "claude-sonnet-5"
+
+
+@pytest.mark.parametrize(
+    ("model", "thinking", "tool_choice"),
+    [
+        ("claude-haiku-4-5", "disabled", "tool"),
+        ("claude-sonnet-5-5", None, "auto"),
+        ("claude-opus-5-6", None, "auto"),
+        ("claude-fable-5-1", None, "auto"),
+        ("", "disabled", "tool"),  # CAPTION_MODEL= left empty means the default
+    ],
+)
+def test_claude_vision_sends_only_what_the_overridden_model_accepts(
+    monkeypatch: pytest.MonkeyPatch, model: str, thinking: str | None, tool_choice: str
+) -> None:
+    monkeypatch.setenv("CAPTION_MODEL", model)
+    tool_block = _FakeToolUseBlock(
+        "report_caption", {"description": "x", "visible_text": "", "confidence": 0.5}
+    )
+    fake_client = _FakeAnthropicClient(_FakeResponse(content=[tool_block]))
+
+    ClaudeVision(client=fake_client).caption(GRADIENT_BYTES, context="")
+
+    kwargs = fake_client.messages.calls[0]
+    assert kwargs["model"] == (model or "claude-sonnet-5")
+    assert (kwargs.get("thinking") or {}).get("type") == thinking
+    assert kwargs["tool_choice"]["type"] == tool_choice
 
 
 def test_claude_vision_downsamples_large_images_before_send() -> None:

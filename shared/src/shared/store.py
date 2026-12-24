@@ -31,9 +31,17 @@ from pathlib import Path
 from typing import Any, Literal
 
 DEFAULT_DB_PATH = "/store/messages.db"
+#: Most rows one message read returns, and widest context radius: these
+#: numbers arrive from a model, and SQLite takes a negative LIMIT as "all".
+MAX_MESSAGE_LIMIT = 200
+MAX_CONTEXT_RADIUS = 50
 
 Direction = Literal["in", "out"]
 Modality = Literal["text", "audio", "image", "doc", "video"]
+
+
+def _clamp(value: int, upper: int) -> int:
+    return max(0, min(value, upper))
 
 
 @dataclass(frozen=True)
@@ -330,13 +338,17 @@ class Store:
         return [self._message_row(r) for r in rows]
 
     def reset_processed(self, modality: Modality) -> int:
-        """Reset every row of `modality` back to `processed = 0` — backs the
-        ingestion worker's `--reprocess` backfill: recompute derived
-        text for a modality after a prompt/model change. Returns the number
-        of rows touched.
+        """Reset every row of `modality` back to `processed = 0` — backs
+        `ingest.worker.Worker.reprocess`: recompute derived
+        text for a modality after a prompt/model change. Rows with no media
+        file are left alone: there is nothing to derive from. Returns the
+        number of rows touched.
         """
         with self._cursor() as cur:
-            cur.execute("UPDATE messages SET processed = 0 WHERE modality = ?", (modality,))
+            cur.execute(
+                "UPDATE messages SET processed = 0 WHERE modality = ? AND media_path IS NOT NULL",
+                (modality,),
+            )
             return cur.rowcount
 
     def get_message(self, message_id: str) -> dict[str, Any] | None:
@@ -345,47 +357,68 @@ class Store:
         return self._message_row(row) if row is not None else None
 
     def list_messages(
-        self, chat_id: str, before: int | None = None, limit: int = 50
+        self,
+        chat_id: str,
+        before: int | None = None,
+        limit: int = 50,
+        before_id: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Most recent messages in a chat, newest first, optionally paginated
-        with `before` (exclusive upper bound on `ts`).
+        """Most recent messages in a chat, newest first, at most
+        `MAX_MESSAGE_LIMIT`. To page back, pass
+        `before_id`, the id of the oldest message already seen; `before` alone
+        (exclusive upper bound on `ts`) skips the rest of that second. Both
+        together, `before` being the ts of `before_id`, mean the same as
+        `before_id` alone. An unknown `before_id` returns nothing.
         """
         sql = "SELECT * FROM messages WHERE chat_id = ?"
         params: list[Any] = [chat_id]
-        if before is not None:
+        if before is not None and before_id is not None:
+            sql += " AND (ts < ? OR ts = (SELECT ts FROM messages WHERE id = ?)) AND ts <= ?"
+            params.extend([before, before_id, before])
+        elif before is not None:
             sql += " AND ts < ?"
             params.append(before)
-        sql += " ORDER BY ts DESC LIMIT ?"
-        params.append(limit)
+        if before_id is not None:
+            sql += (
+                " AND (ts, rowid) < "
+                "(SELECT ts, rowid FROM messages WHERE id = ? AND chat_id = ?)"
+            )
+            params += [before_id, chat_id]
+        # Telegram dates are whole seconds: rowid (ingestion order) settles ties.
+        sql += " ORDER BY ts DESC, rowid DESC LIMIT ?"
+        params.append(_clamp(limit, MAX_MESSAGE_LIMIT))
         with self._cursor() as cur:
             rows = cur.execute(sql, params).fetchall()
         return [self._message_row(r) for r in rows]
 
     def get_context(self, message_id: str, radius: int = 3) -> list[dict[str, Any]]:
-        """`radius` messages before and after `message_id` in the same chat,
-        chronologically ordered, including the anchor message itself. Empty
-        list if `message_id` doesn't exist.
+        """`radius` messages (at most `MAX_CONTEXT_RADIUS`) before and after
+        `message_id` in the same chat, chronologically ordered, including the
+        anchor message itself. Empty list if `message_id` doesn't exist.
         """
+        radius = _clamp(radius, MAX_CONTEXT_RADIUS)
         with self._cursor() as cur:
             anchor = cur.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone()
             if anchor is None:
                 return []
-            chat_id, ts = anchor["chat_id"], anchor["ts"]
+            chat_id = anchor["chat_id"]
             before_rows = cur.execute(
                 """
                 SELECT * FROM messages
-                WHERE chat_id = ? AND (ts < ? OR (ts = ? AND id < ?))
-                ORDER BY ts DESC, id DESC LIMIT ?
+                WHERE chat_id = ?
+                  AND (ts, rowid) < (SELECT ts, rowid FROM messages WHERE id = ?)
+                ORDER BY ts DESC, rowid DESC LIMIT ?
                 """,
-                (chat_id, ts, ts, message_id, radius),
+                (chat_id, message_id, radius),
             ).fetchall()
             after_rows = cur.execute(
                 """
                 SELECT * FROM messages
-                WHERE chat_id = ? AND (ts > ? OR (ts = ? AND id > ?))
-                ORDER BY ts ASC, id ASC LIMIT ?
+                WHERE chat_id = ?
+                  AND (ts, rowid) > (SELECT ts, rowid FROM messages WHERE id = ?)
+                ORDER BY ts ASC, rowid ASC LIMIT ?
                 """,
-                (chat_id, ts, ts, message_id, radius),
+                (chat_id, message_id, radius),
             ).fetchall()
         ordered = list(reversed(before_rows)) + [anchor] + list(after_rows)
         return [self._message_row(r) for r in ordered]
@@ -429,7 +462,7 @@ class Store:
             sql += " AND m.chat_id = ?"
             params.append(chat_id)
         sql += " ORDER BY messages_fts.rank LIMIT ?"
-        params.append(limit)
+        params.append(_clamp(limit, MAX_MESSAGE_LIMIT))
         with self._cursor() as cur:
             rows = cur.execute(sql, params).fetchall()
         results = []
@@ -515,22 +548,33 @@ class Store:
         """
         row_ts = int(time.time()) if ts is None else ts
         with self._cursor() as cur:
-            cur.execute(
-                """
-                INSERT INTO audit_log (ts, action, chat_id, payload, approved_by)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (
-                    row_ts,
-                    action,
-                    chat_id,
-                    json.dumps(payload) if payload is not None else None,
-                    approved_by,
-                ),
-            )
-            lastrowid = cur.lastrowid
-            assert lastrowid is not None  # INSERT always assigns a rowid
-            return lastrowid
+            return self._insert_audit(cur, action, chat_id, payload, approved_by, row_ts)
+
+    @staticmethod
+    def _insert_audit(
+        cur: sqlite3.Cursor,
+        action: str,
+        chat_id: str | None,
+        payload: dict[str, Any] | None,
+        approved_by: str | None,
+        ts: int,
+    ) -> int:
+        cur.execute(
+            """
+            INSERT INTO audit_log (ts, action, chat_id, payload, approved_by)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                ts,
+                action,
+                chat_id,
+                json.dumps(payload) if payload is not None else None,
+                approved_by,
+            ),
+        )
+        lastrowid = cur.lastrowid
+        assert lastrowid is not None  # INSERT always assigns a rowid
+        return lastrowid
 
     def list_audit(
         self, chat_id: str | None = None, limit: int = 50
@@ -617,6 +661,13 @@ class Store:
             rows = cur.execute(sql, params).fetchall()
         return [dict(r) for r in rows]
 
+    def count_queued_sends(self, status: str = "pending") -> int:
+        with self._cursor() as cur:
+            row = cur.execute(
+                "SELECT COUNT(*) FROM send_queue WHERE status = ?", (status,)
+            ).fetchone()
+        return row[0]
+
     def claim_queued_send(self, queue_id: int) -> bool:
         """Atomically move one row `pending` -> `sending`. Exactly one caller
         can win the claim, even across processes (it is a single conditional
@@ -668,6 +719,85 @@ class Store:
                 (status, approved_by, sent_message_id, row_ts, queue_id, from_status),
             )
             return cur.rowcount > 0
+
+    # -- in-flight sends --------------------------------------------------------
+    # A send is recorded as a `sending` row *before* the bridge is called, and
+    # closed together with its audit row in one transaction. Whatever interrupts
+    # it leaves the row behind.
+
+    def begin_auto_send(self, chat_id: str, text: str, reason: str, ts: int) -> int:
+        with self._cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO send_queue (chat_id, text, reason, status, created_ts, approved_by)
+                VALUES (?, ?, ?, 'sending', ?, 'auto-policy')
+                """,
+                (chat_id, text, reason, ts),
+            )
+            lastrowid = cur.lastrowid
+            assert lastrowid is not None  # INSERT always assigns a rowid
+            return lastrowid
+
+    def count_auto_sends_in_flight(self, chat_id: str, since_ts: int) -> int:
+        """Auto sends not closed: under way, or cut short. They may have left,
+        so they count against the rate limit.
+        """
+        with self._cursor() as cur:
+            return int(
+                cur.execute(
+                    "SELECT COUNT(*) FROM send_queue WHERE status = 'sending' "
+                    "AND approved_by = 'auto-policy' AND chat_id = ? AND created_ts >= ?",
+                    (chat_id, since_ts),
+                ).fetchone()[0]
+            )
+
+    def find_unclosed_auto_send(self, chat_id: str, text: str, since_ts: int) -> int | None:
+        """Id of an auto send of this text to this chat that was never closed."""
+        with self._cursor() as cur:
+            row = cur.execute(
+                "SELECT id FROM send_queue WHERE status = 'sending' "
+                "AND approved_by = 'auto-policy' AND chat_id = ? AND text = ? AND created_ts >= ? "
+                "ORDER BY id DESC LIMIT 1",
+                (chat_id, text, since_ts),
+            ).fetchone()
+            return None if row is None else int(row[0])
+
+    def finish_auto_send(
+        self, queue_id: int, chat_id: str, payload: dict[str, Any], ts: int
+    ) -> None:
+        """Delivered: the audit row replaces the in-flight row."""
+        with self._cursor() as cur:
+            cur.execute("DELETE FROM send_queue WHERE id = ?", (queue_id,))
+            self._insert_audit(cur, "send", chat_id, payload, "auto-policy", ts)
+
+    def requeue_auto_send(
+        self, queue_id: int, chat_id: str, payload: dict[str, Any], ts: int
+    ) -> None:
+        """Not delivered: the in-flight row waits for a human, like any queued send."""
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE send_queue SET status = 'pending', approved_by = NULL, reason = ? "
+                "WHERE id = ?",
+                (payload["reason"], queue_id),
+            )
+            self._insert_audit(cur, "send_queued", chat_id, payload, None, ts)
+
+    def finish_released_send(
+        self,
+        queue_id: int,
+        chat_id: str,
+        payload: dict[str, Any],
+        approved_by: str,
+        ts: int,
+    ) -> None:
+        """A released send was delivered: resolve its row and audit it."""
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE send_queue SET status = 'approved', approved_by = ?, "
+                "sent_message_id = ?, resolved_ts = ? WHERE id = ? AND status = 'sending'",
+                (approved_by, payload["message_id"], ts, queue_id),
+            )
+            self._insert_audit(cur, "send", chat_id, payload, approved_by, ts)
 
     # -- ingest cursor (see `ingest_cursor` migration above) ----
 

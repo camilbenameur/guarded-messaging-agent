@@ -21,7 +21,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from shared.fake_bridge import FakeBridge
 from shared.store import Message, Store
 
-from mcp_server.draft_client import MockDraft
+from mcp_server.draft_client import IncompleteAnswer, MockDraft
 from mcp_server.gate import KILL_SWITCH_ENV
 from mcp_server.server import create_mcp_server
 
@@ -158,6 +158,46 @@ def test_propose_tools_write_one_audit_row_and_send_nothing(
     assert bridge.outbox == [] and store.list_queued_sends() == []
 
 
+class _RecordingDraft(MockDraft):
+    def __init__(self) -> None:
+        self.threads: list[list[str]] = []
+
+    def _record(self, thread: list[dict[str, Any]]) -> None:
+        self.threads.append([m["id"] for m in thread])
+
+    def draft_reply(self, thread, instructions):
+        self._record(thread)
+        return super().draft_reply(thread, instructions)
+
+    def analyze(self, thread):
+        self._record(thread)
+        return super().analyze(thread)
+
+    def summarize(self, thread):
+        self._record(thread)
+        return super().summarize(thread)
+
+
+def test_propose_tools_hand_the_model_the_latest_messages_oldest_first(store: Store) -> None:
+    draft = _RecordingDraft()
+    mcp = create_mcp_server(store, draft, None)
+    call(mcp, "draft_reply", chat_id="chat-1", instructions="x", limit=3)
+    call(mcp, "analyze_conversation", chat_id="chat-1", limit=3)
+    call(mcp, "summarize_chat", chat_id="chat-1", limit=3)
+    assert draft.threads == [["m5", "m6", "m7"]] * 3
+
+
+def test_an_unfinished_answer_fails_the_tool_and_is_not_audited(store: Store) -> None:
+    class Cut(MockDraft):
+        def draft_reply(self, thread, instructions):
+            raise IncompleteAnswer("stop_reason=max_tokens")
+
+    with pytest.raises(ToolError, match="max_tokens"):
+        mcp = create_mcp_server(store, Cut(), None)
+        call(mcp, "draft_reply", chat_id="chat-1", instructions="x")
+    assert store.list_audit(chat_id="chat-1") == []
+
+
 # -- read tools: every argument is honoured -------------------------------------------
 
 
@@ -172,6 +212,22 @@ def test_list_messages_honours_before_and_limit(mcp: MCPServer) -> None:
 
     older = rows(mcp, "list_messages", chat_id="chat-1", before=newest[-1]["ts"], limit=3)
     assert [m["id"] for m in older] == ["m4", "m3", "m2"]
+
+    by_id = rows(mcp, "list_messages", chat_id="chat-1", before_id="m5", limit=3)
+    assert by_id == older
+
+
+def test_list_messages_pages_within_one_second(mcp: MCPServer, store: Store) -> None:
+    for i in (40, 41, 42):
+        store.upsert_message(
+            Message(f"m{i}", "chat-3", "alice", 1_700_000_000, "in", "text", "album", processed=1)
+        )
+    first = rows(mcp, "list_messages", chat_id="chat-3", limit=2)
+    last = first[-1]
+    rest = rows(
+        mcp, "list_messages", chat_id="chat-3", before=last["ts"], before_id=last["id"], limit=2
+    )
+    assert [m["id"] for m in first + rest] == ["m42", "m41", "m40"]
 
 
 def test_search_messages_can_be_scoped_to_one_chat(mcp: MCPServer) -> None:
@@ -202,3 +258,104 @@ def test_get_media_returns_path_and_meta_or_a_clear_error(mcp: MCPServer, store:
         call(mcp, "get_media", message_id="m1")
     with pytest.raises(ToolError, match="no message"):
         call(mcp, "get_media", message_id="nope")
+
+
+@pytest.mark.parametrize("modality", ["doc", "video", "image"])
+def test_get_media_says_when_a_file_was_not_downloaded(
+    mcp: MCPServer, store: Store, modality: str
+) -> None:
+    store.upsert_message(_msg(31, modality=modality))
+    with pytest.raises(ToolError, match="not downloaded"):
+        call(mcp, "get_media", message_id="m31")
+
+
+@pytest.mark.parametrize(
+    ("chat_id", "text", "why"),
+    [
+        ("Alice", "yes", "unknown chat_id"),
+        ("chat-1", "  \n ", "empty"),
+        ("chat-1", "x" * 4097, "4096"),
+    ],
+)
+def test_a_send_that_could_never_leave_is_denied_instead_of_queued(
+    mcp: MCPServer, store: Store, bridge: FakeBridge, chat_id: str, text: str, why: str
+) -> None:
+    store.set_policy("chat-1", AUTO)
+    with pytest.raises(ToolError, match=f"send denied: .*{why}"):
+        call(mcp, "send_message", chat_id=chat_id, text=text)
+    assert bridge.outbox == [] and store.list_queued_sends() == []
+    assert [r["action"] for r in store.list_audit(chat_id=chat_id)] == ["send_denied"]
+
+
+def test_a_first_contact_by_peer_id_is_still_queued(mcp: MCPServer, store: Store) -> None:
+    (out,) = call(mcp, "send_message", chat_id="+33600000000", text="x" * 4096)
+    assert out.startswith("queued for human approval")
+
+
+@pytest.mark.parametrize(
+    ("tool", "args"),
+    [
+        ("list_messages", {}),
+        ("search_messages", {"query": "message"}),
+        ("draft_reply", {"instructions": "be brief"}),
+        ("analyze_conversation", {}),
+        ("summarize_chat", {}),
+    ],
+)
+def test_read_and_propose_tools_refuse_an_unknown_chat(
+    mcp: MCPServer, store: Store, tool: str, args: dict[str, str]
+) -> None:
+    with pytest.raises(ToolError, match="unknown chat_id"):
+        call(mcp, tool, chat_id="Alice", **args)
+    assert store.list_audit(chat_id="Alice") == []
+
+
+def test_propose_tools_give_the_latest_messages_in_reading_order(store: Store) -> None:
+    draft = _RecordingDraft()
+    mcp = create_mcp_server(store, draft, None)
+    call(mcp, "draft_reply", chat_id="chat-1", instructions="be brief", limit=3)
+    call(mcp, "analyze_conversation", chat_id="chat-1", limit=3)
+    call(mcp, "summarize_chat", chat_id="chat-1", limit=3)
+
+    assert draft.threads == [["m5", "m6", "m7"]] * 3
+
+
+def test_list_messages_pages_by_id_within_one_chat(mcp: MCPServer) -> None:
+    older = rows(mcp, "list_messages", chat_id="chat-1", before_id="m5", limit=3)
+    assert [m["id"] for m in older] == ["m4", "m3", "m2"]
+    for unknown in ("nope", "m20"):  # m20 belongs to chat-2
+        with pytest.raises(ToolError, match="no message with id"):
+            call(mcp, "list_messages", chat_id="chat-1", before_id=unknown)
+
+
+@pytest.mark.parametrize("asked, got", [(-1, 0), (0, 0), (10**9, 200)])
+def test_tool_limits_are_bounded(
+    mcp: MCPServer, store: Store, monkeypatch: pytest.MonkeyPatch, asked: int, got: int
+) -> None:
+    """SQLite reads a negative LIMIT as "all rows", and the model picks the number."""
+    for i in range(100, 320):
+        store.upsert_message(_msg(i))
+    read: list[int] = []
+    list_messages = store.list_messages
+
+    def spy(chat_id: str, **kw: Any) -> list[dict[str, Any]]:
+        found = list_messages(chat_id, **kw)
+        read.append(len(found))
+        return found
+
+    monkeypatch.setattr(store, "list_messages", spy)
+    listed = rows(mcp, "list_messages", chat_id="chat-1", limit=asked)
+    assert len([r for r in listed if r != []]) == got  # an empty list comes as one "[]"
+    hits = rows(mcp, "search_messages", query="message", limit=asked)
+    assert len([r for r in hits if r != []]) == got
+    call(mcp, "draft_reply", chat_id="chat-1", instructions="yes", limit=asked)
+    call(mcp, "analyze_conversation", chat_id="chat-1", limit=asked)
+    call(mcp, "summarize_chat", chat_id="chat-1", limit=asked)
+    assert read == [got] * 4
+
+
+@pytest.mark.parametrize("asked, got", [(-1, 1), (10**9, 101)])
+def test_context_radius_is_bounded(mcp: MCPServer, store: Store, asked: int, got: int) -> None:
+    for i in range(100, 320):
+        store.upsert_message(_msg(i))
+    assert len(rows(mcp, "get_message_context", message_id="m200", radius=asked)) == got

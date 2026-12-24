@@ -28,6 +28,8 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
@@ -40,13 +42,33 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from mcp_server.draft_client import DraftClient, build_default_draft_client
+from mcp_server.draft_client import DraftClient, IncompleteAnswer, build_default_draft_client
 from mcp_server.gate import SendGate
 
 logger = logging.getLogger(__name__)
 
 SERVER_NAME = "messaging-agent-mcp"
 STREAMABLE_HTTP_PATH = "/mcp"
+#: Longest text Telegram takes as one message.
+MAX_MESSAGE_CHARS = 4096
+
+
+def _is_peer_id(chat_id: str) -> bool:
+    """Whether `TelethonBridge` could address `chat_id` (a numeric peer id)."""
+    try:
+        int(chat_id)
+    except ValueError:
+        return False
+    return True
+
+
+@contextmanager
+def _incomplete_is_a_tool_error() -> Iterator[None]:
+    """Show the client why there is no text (the SDK hides other exceptions)."""
+    try:
+        yield
+    except IncompleteAnswer as exc:
+        raise ToolError(str(exc)) from exc
 
 
 def create_mcp_server(
@@ -62,6 +84,33 @@ def create_mcp_server(
         draft_client = build_default_draft_client()
     send_gate = SendGate(store, bridge=bridge)
 
+    def is_known_chat(chat_id: str) -> bool:
+        return store.get_chat(chat_id) is not None or bool(
+            store.list_messages(chat_id, limit=1)
+        )
+
+    def require_chat(chat_id: str) -> None:
+        if not is_known_chat(chat_id):
+            raise ToolError(f"unknown chat_id {chat_id!r}: use one from list_chats")
+
+    def unsendable(chat_id: str, text: str) -> str | None:
+        """Why this request could never be sent, or None. An unknown numeric id
+        is not a reason: a first contact goes to the queue like any send.
+        """
+        if not text.strip():
+            return "the text is empty"
+        if len(text) > MAX_MESSAGE_CHARS:
+            return f"the text is {len(text)} characters, over the {MAX_MESSAGE_CHARS} limit"
+        if not is_known_chat(chat_id) and not _is_peer_id(chat_id):
+            return f"unknown chat_id {chat_id!r}: use one from list_chats"
+        return None
+
+    def thread_for_draft(chat_id: str, limit: int) -> list[dict[str, Any]]:
+        """The last `limit` messages in reading order: the store lists them
+        newest first, and a model reads a conversation top to bottom.
+        """
+        return list(reversed(store.list_messages(chat_id, limit=limit)))
+
     mcp = MCPServer(SERVER_NAME)
 
     # -- read tools (no side effects) ----------------------------------------
@@ -76,14 +125,23 @@ def create_mcp_server(
 
     @mcp.tool()
     def list_messages(
-        chat_id: str, before: int | None = None, limit: int = 50
+        chat_id: str,
+        before: int | None = None,
+        limit: int = 50,
+        before_id: str | None = None,
     ) -> list[dict[str, Any]]:
         """Fetch the most recent messages in one chat, newest first. Call this
         to read/catch up on a conversation once you have its chat_id (e.g.
-        from list_chats or a search hit). Pass `before` (a message ts) to page
-        further back into history.
+        from list_chats or a search hit). To page further back into history,
+        pass `before_id`, the id of the oldest message you got. `before` (a
+        ts) jumps to messages older than that second. `limit` is capped at 200.
         """
-        return store.list_messages(chat_id, before=before, limit=limit)
+        require_chat(chat_id)
+        if before_id is not None:
+            anchor = store.get_message(before_id)
+            if anchor is None or anchor["chat_id"] != chat_id:
+                raise ToolError(f"no message with id {before_id!r} in chat {chat_id!r}")
+        return store.list_messages(chat_id, before=before, limit=limit, before_id=before_id)
 
     @mcp.tool()
     def search_messages(
@@ -95,6 +153,8 @@ def create_mcp_server(
         or scoped to one via `chat_id` — instead of paging through
         list_messages looking for it by hand.
         """
+        if chat_id is not None:
+            require_chat(chat_id)
         return store.search(query, chat_id=chat_id, limit=limit)
 
     @mcp.tool()
@@ -108,18 +168,24 @@ def create_mcp_server(
 
     @mcp.tool()
     def get_media(message_id: str) -> dict[str, Any]:
-        """Return the stored media for one message: its on-disk path and
-        best-effort metadata (duration, mime, dims). Call this when a
-        message's modality is audio/image/doc/video and you need the raw file
-        itself, not just its derived content_text (transcript/caption) —
-        e.g. to re-listen to a voice note or inspect an image directly.
+        """Return where the server stored one message's media, with best-effort
+        metadata (duration, mime, dims). Only voice notes and images are
+        downloaded; documents and videos are not, so for them there is only the
+        name and metadata already in the message. The result is a path on the
+        server, not the file's content.
         """
         message = store.get_message(message_id)
         if message is None:
             raise ToolError(f"no message with id {message_id!r}")
         media_path = message.get("media_path")
         if media_path is None:
-            raise ToolError(f"message {message_id!r} has no attached media")
+            modality = message["modality"]
+            if modality == "text":
+                raise ToolError(f"message {message_id!r} has no attached media")
+            raise ToolError(
+                f"the {modality} file of message {message_id!r} was not downloaded "
+                "(only voice notes and images within the size cap are)"
+            )
         return {
             "message_id": message_id,
             "media_path": media_path,
@@ -136,8 +202,10 @@ def create_mcp_server(
         is send_message, which is gated). Returns the proposed text only; the
         attempt is recorded in the audit log.
         """
-        thread = store.list_messages(chat_id, limit=limit)
-        draft = draft_client.draft_reply(thread, instructions)
+        require_chat(chat_id)
+        thread = thread_for_draft(chat_id, limit)
+        with _incomplete_is_a_tool_error():
+            draft = draft_client.draft_reply(thread, instructions)
         store.append_audit(
             "draft", chat_id, {"instructions": instructions, "draft": draft.text}
         )
@@ -150,8 +218,10 @@ def create_mcp_server(
         conversation is going, or whether it needs attention, before deciding
         whether to draft a reply, summarize it, or escalate.
         """
-        thread = store.list_messages(chat_id, limit=limit)
-        analysis = draft_client.analyze(thread)
+        require_chat(chat_id)
+        thread = thread_for_draft(chat_id, limit)
+        with _incomplete_is_a_tool_error():
+            analysis = draft_client.analyze(thread)
         store.append_audit("analyze", chat_id, {"analysis": analysis.text})
         return analysis.text
 
@@ -161,8 +231,10 @@ def create_mcp_server(
         for "what did I miss" or daily-digest style requests instead of
         re-reading every message from list_messages yourself.
         """
-        thread = store.list_messages(chat_id, limit=limit)
-        summary = draft_client.summarize(thread)
+        require_chat(chat_id)
+        thread = thread_for_draft(chat_id, limit)
+        with _incomplete_is_a_tool_error():
+            summary = draft_client.summarize(thread)
         store.append_audit("summarize", chat_id, {"summary": summary.text})
         return summary.text
 
@@ -179,7 +251,11 @@ def create_mcp_server(
         Every outcome is audit-logged inside the gate. This is the ONLY
         sanctioned path to sending; never try to reach the bridge directly.
         """
-        result = send_gate.request_send(chat_id, text)
+        reason = unsendable(chat_id, text)
+        if reason is None:
+            result = send_gate.request_send(chat_id, text)
+        else:
+            result = send_gate.refuse_request(chat_id, text, reason)
         if result.status == "sent":
             return f"sent: message_id={result.message_id}"
         if result.status == "queued":
