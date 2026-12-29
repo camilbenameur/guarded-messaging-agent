@@ -30,9 +30,10 @@ Design points
   read-contents request), no typing indicator, no online status
   (`receive_updates=False`).
 - **Flood-wait.** Telethon's own auto-sleep is disabled (`flood_sleep_threshold=0`)
-  so every `FloodWaitError` reaches `_retry`, which sleeps the wait Telegram asked
+  so every flood wait reaches `_retry`, which sleeps the wait Telegram asked
   for (plus one second) and retries up to `max_flood_retries` times. A wait longer
-  than `max_flood_wait` or too many retries raises `BridgeRateLimited`
+  than `max_flood_wait`, too many retries, or a wait asked for while connecting raises
+  `BridgeRateLimited`
   carrying `retry_after`; nothing is lost because the cursor only advances for
   events that were returned.
 - **Event ids encode the cursor.** The worker persists the id of the last event as
@@ -144,10 +145,19 @@ def parse_event_id(event_id: str) -> Key:
     return (int(m.group(1)), m.group(2), int(m.group(3)))
 
 
-def _flood_error_type() -> type[BaseException]:
-    from telethon.errors import FloodWaitError
+def _flood_errors() -> tuple[type[BaseException], ...]:
+    """Telegram's "come back in N seconds" errors, which all carry `seconds`. The one
+    for downloads on a non-premium account is not a `FloodWaitError`, and older
+    Telethon versions do not have it.
+    """
+    from telethon import errors
 
-    return FloodWaitError
+    premium = getattr(errors, "FloodPremiumWaitError", None)
+    return (errors.FloodWaitError,) if premium is None else (errors.FloodWaitError, premium)
+
+
+def _flood_wait(exc: BaseException) -> float:
+    return float(getattr(exc, "seconds", 0)) + 1.0
 
 
 def _refused_by_server(exc: BaseException) -> bool:
@@ -406,9 +416,11 @@ class TelethonBridge:
                 client = self._make_client()
                 try:
                     await self._limit(client.connect())
-                except BaseException:  # the transport may be open already
+                except BaseException as exc:  # the transport may be open already
                     with suppress(Exception):
                         await self._limit(client.disconnect())
+                    if isinstance(exc, _flood_errors()):  # not slept on: we hold the lock
+                        raise BridgeRateLimited(_flood_wait(exc)) from exc
                     raise
                 self._client = client
             timed_out = False
@@ -435,7 +447,7 @@ class TelethonBridge:
     async def _retry(
         self, factory: Callable[[], Awaitable[Any]], max_wait: float | None = None
     ) -> Any:
-        flood = _flood_error_type()
+        flood = _flood_errors()
         limit = self.max_flood_wait if max_wait is None else min(max_wait, self.max_flood_wait)
         attempt = 0
         slept = 0.0
@@ -443,7 +455,7 @@ class TelethonBridge:
             try:
                 return await factory()
             except flood as exc:
-                wait = float(getattr(exc, "seconds", 0)) + 1.0
+                wait = _flood_wait(exc)
                 attempt += 1
                 slept += wait
                 if (

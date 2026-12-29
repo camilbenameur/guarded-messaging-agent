@@ -376,6 +376,38 @@ def test_flood_wait_gives_up_with_retry_after():
     assert sleeps.calls == []  # too long to block: report instead of sleeping
 
 
+def test_a_flood_wait_for_non_premium_accounts_backs_off_too():
+    errors = pytest.importorskip("telethon.errors")
+    waits = [3]
+
+    class SlowDownload(FakeTelegramClient):
+        async def download_media(self, message, file=bytes):
+            if waits:
+                raise errors.FloodPremiumWaitError(request=None, capture=waits.pop())
+            return await super().download_media(message, file)
+
+    voice = FakeMessage(2, T0, voice=object(), file=file_info(size=5), payload=b"OggS!")
+    bridge, sleeps = make_bridge(SlowDownload([FakeChat(42, [voice])]))
+    assert bridge.download_media("42.2") == b"OggS!"
+    assert sleeps.calls == [4.0]
+
+
+def test_a_flood_wait_while_connecting_is_reported_not_slept_on():
+    errors = pytest.importorskip("telethon.errors")
+
+    class ToldToWait(FakeTelegramClient):
+        async def connect(self) -> None:
+            await super().connect()
+            raise errors.FloodWaitError(request=None, capture=1800)
+
+    client = ToldToWait(scenario_chats())
+    bridge, sleeps = make_bridge(client)
+    with pytest.raises(BridgeRateLimited) as raised:
+        bridge.poll(None)
+    assert raised.value.retry_after == 1801.0
+    assert sleeps.calls == [] and not client.connected
+
+
 def test_flood_wait_on_send_retries_and_sends_once():
     client = FakeTelegramClient(
         [FakeChat(42, [FakeMessage(1, T0, "x")])], flood={"send_message": [4]}
