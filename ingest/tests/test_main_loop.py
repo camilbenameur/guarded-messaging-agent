@@ -198,3 +198,13 @@ def test_a_deleted_media_file_does_not_block_the_rows_after_it(tmp_path):
     assert store.get_message("a1")["content_text"] == "old transcript"
     assert store.get_message("a2")["content_text"] == "new transcript"
     assert store.list_pending() == []
+
+
+@pytest.mark.parametrize("cap", ["1,000", "1k"])
+def test_an_unreadable_caption_cap_stops_the_worker(start, monkeypatch, capsys, cap):
+    """It used to lift the cap, so every image went to the paid API."""
+    monkeypatch.setenv("BRIDGE", "fake")
+    monkeypatch.setenv("MAX_CAPTION_IMAGES", cap)
+    assert entry.main([]) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("error: MAX_CAPTION_IMAGES must be a whole number") and cap in err

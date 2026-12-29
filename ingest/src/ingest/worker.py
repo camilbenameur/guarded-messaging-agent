@@ -49,15 +49,21 @@ DEFAULT_CURSOR_KEY = "default"
 _ENV_MAX_CAPTION_IMAGES = "MAX_CAPTION_IMAGES"
 
 
+class ConfigError(ValueError):
+    """A setting the worker cannot run with."""
+
+
 def _default_max_caption_images() -> int | None:
     raw = os.environ.get(_ENV_MAX_CAPTION_IMAGES)
     if not raw:
         return None
     try:
         return int(raw)
-    except ValueError:
-        logger.warning("worker.invalid_max_caption_images_env", extra={"value": raw})
-        return None
+    except ValueError:  # reading it as "no cap" would lift the guard on paid calls
+        raise ConfigError(
+            f"{_ENV_MAX_CAPTION_IMAGES} must be a whole number, got {raw!r}."
+        ) from None
+
 
 # Placeholder `content_text` for modalities whose real text is derived later
 # by an STT/vision hook (see `Worker.process_pending`).

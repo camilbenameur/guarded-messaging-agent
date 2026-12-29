@@ -24,7 +24,7 @@ from collections.abc import Mapping
 from shared.bridge_factory import BridgeConfigError, bridge_kind, build_bridge
 from shared.store import DEFAULT_DB_PATH, Store
 
-from ingest.worker import DEFAULT_CURSOR_KEY, Worker
+from ingest.worker import DEFAULT_CURSOR_KEY, ConfigError, Worker
 
 logger = logging.getLogger("ingest")
 
@@ -101,14 +101,18 @@ def main(argv: list[str] | None = None) -> int:
 
     vision = ClaudeVision() if os.environ.get("ANTHROPIC_API_KEY") else MockVision()
     store = Store(os.environ.get("STORE_DB_PATH", DEFAULT_DB_PATH))
-    worker = Worker(
-        bridge,
-        store,
-        stt=WhisperSTT(),
-        vision=vision,
-        media_dir=os.environ.get("MEDIA_DIR", "/media"),
-        cursor_key=cursor_key_for(os.environ, store),
-    )
+    try:
+        worker = Worker(
+            bridge,
+            store,
+            stt=WhisperSTT(),
+            vision=vision,
+            media_dir=os.environ.get("MEDIA_DIR", "/media"),
+            cursor_key=cursor_key_for(os.environ, store),
+        )
+    except ConfigError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     run(worker, float(os.environ.get("INGEST_INTERVAL", "30")))
     return 0
 

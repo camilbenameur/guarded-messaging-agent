@@ -25,6 +25,8 @@ Reading and ingestion:
 - The limit of 500 events per poll is gone, with the `max_events` argument of `TelethonBridge` and `DEFAULT_MAX_EVENTS`.
 - Stored rows are not recomputed. `python -m ingest --reprocess audio` or `image` does it for voice notes and images (images call the API if a key is configured), not for documents or videos.
 
+- `python -m ingest` stops with an error when `MAX_CAPTION_IMAGES` is not a whole number (`1,000`, `1k`). It used to run with no cap on paid captions.
+
 Drafts:
 
 - `draft_reply`, `analyze_conversation` and `summarize_chat` return an error when the model's answer is cut or refused. A cut answer or caption is retried once with a larger limit, which can cost more.
