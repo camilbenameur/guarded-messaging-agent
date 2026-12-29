@@ -191,6 +191,23 @@ def test_first_poll_backfill_window():
     assert [e.text for e in events] == ["recent"]
 
 
+def test_no_backfill_means_from_the_first_poll_on():
+    now = [NOW]
+    chat = FakeChat(1, [FakeMessage(1, NOW - 60, "before")])
+    client = FakeTelegramClient([chat])
+    bridge = TelethonBridge(
+        1, "h", "x", client_factory=lambda: client, clock=lambda: now[0], backfill_days=0
+    )
+    cursor, seen = None, []
+    for i in range(1, 5):  # one message lands 10 s before each poll but the first
+        events = bridge.poll(cursor)
+        seen += [e.text for e in events]
+        cursor = events[-1].id if events else cursor
+        chat.messages.append(FakeMessage(i + 1, now[0] + 20, f"new {i}"))
+        now[0] += 30
+    assert seen == ["new 1", "new 2", "new 3"]
+
+
 def test_cursor_resume_returns_only_newer_events():
     client = FakeTelegramClient(scenario_chats())
     bridge, _ = make_bridge(client)

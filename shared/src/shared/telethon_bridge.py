@@ -46,7 +46,8 @@ Design points
   poll minus `settle_seconds` are left for the next poll. The margin covers a
   local clock running ahead of Telegram's by up to that much.
 - **First run does not backfill the whole account.** With no cursor it looks back
-  `backfill_days` (default 7) and at most `per_chat_limit` messages per chat.
+  `backfill_days` (default 7) from its first poll, and at most `per_chat_limit`
+  messages per chat. 0 means only what arrives from that first poll on.
 
 Event mapping: text (with or without a link preview) -> `text`; voice note ->
 `audio`; photo -> `image`; video, video note, GIF -> `video`; any other file ->
@@ -300,6 +301,7 @@ class TelethonBridge:
         self._start_lock = threading.Lock()
         self._op_lock = threading.Lock()
         self._client: Any = None
+        self._first_since: int | None = None  # where a poll without a cursor starts
 
     # -- sync <-> async plumbing ------------------------------------------------
 
@@ -496,7 +498,11 @@ class TelethonBridge:
     # -- implementations ------------------------------------------------------------
 
     async def _poll(self, client: Any, cursor: Key | None) -> list[BridgeEvent]:
-        since = cursor[0] if cursor else int(self._clock() - self.backfill_days * 86400)
+        if cursor is None and self._first_since is None:
+            # Fixed once: a start that moved with the clock would always stay ahead of
+            # `newest` with `backfill_days=0`, and nothing would ever be returned.
+            self._first_since = int(self._clock() - self.backfill_days * 86400)
+        since = cursor[0] if cursor else self._first_since
         offset = datetime.fromtimestamp(since - 1, UTC)  # exclusive bound, keep same-second msgs
         # Read before the first request: nothing newer may move the cursor (see the docstring).
         newest = int(self._clock()) - self.settle_seconds

@@ -41,6 +41,7 @@ Drafts:
 - A voice note longer than 15 minutes was cut without a word. Its transcript now ends with `(truncated)`.
 - `python -m ingest` run without Docker ignored `.env`, then stopped on `/store` and `/media`. It now reads `.env` from the current directory (a variable already set wins), and an unusable path gives an error that names the variable to set.
 - The `.env` reader of the commands run on the host kept the first of two identical keys and ignored `export`: `SEND_KILL_SWITCH=1` appended to a copy of `.env.example` did not stop a release from the console. It now reads the file as Compose does.
+- With `TELEGRAM_BACKFILL_DAYS=0` nothing was ever ingested. It now means "from the first poll on", and a negative value is an error.
 - One media file that could never be downloaded (over the size cap, deleted, empty) stopped ingestion for every chat.
 - A message arriving during a poll could be skipped, and a long run of service or unsupported messages could hold the cursor back.
 - A store first used with the fake bridge ingested nothing after switching to Telegram.
