@@ -180,7 +180,8 @@ def test_a_text_with_a_link_preview_stays_a_text():
 def test_include_channels_flag():
     client = FakeTelegramClient(scenario_chats())
     events = make_bridge(client, include_channels=True)[0].poll(None)
-    assert "-1002" in {e.chat_id for e in events}
+    # The gate's `is_group` rule must hold for a channel: a send reaches all its readers.
+    assert {e.chat_id: e.is_group for e in events} == {"42": False, "-1001": True, "-1002": True}
 
 
 def test_first_poll_backfill_window():

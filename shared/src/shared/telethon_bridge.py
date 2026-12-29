@@ -55,7 +55,8 @@ Event mapping: text (with or without a link preview) -> `text`; voice note ->
 `doc`. A caption goes in
 `media_meta["caption"]`. Service messages and unsupported content (polls,
 locations...) are skipped. Own messages have `sender_id == "me"` and direction
-`out`. Broadcast channels are skipped unless `include_channels=True`.
+`out`. Broadcast channels are skipped unless `include_channels=True`; `is_group` is
+true for them, as for groups: what is sent there reaches many people.
 Telegram's service chat (id 777000, where login codes arrive) is skipped unless
 `include_service_chat=True`.
 """
@@ -538,16 +539,17 @@ class TelethonBridge:
         for dialog in dialogs:
             if dialog.id == SERVICE_CHAT_ID and not self.include_service_chat:
                 continue  # login codes arrive here; never ingest them by default
-            if getattr(dialog, "is_channel", False) and not getattr(dialog, "is_group", False):
-                if not self.include_channels:
-                    continue
+            # Telethon says `is_channel` for a supergroup too, but `is_group` only for groups.
+            is_group = bool(getattr(dialog, "is_group", False))
+            is_channel = bool(getattr(dialog, "is_channel", False))
+            if is_channel and not is_group and not self.include_channels:
+                continue
             if dialog.date is not None and int(dialog.date.timestamp()) < since:
                 continue
             chat_id = str(dialog.id)
-            is_group = bool(getattr(dialog, "is_group", False))
 
             async def fetch(
-                entity=dialog.entity, chat_id=chat_id, is_group=is_group
+                entity=dialog.entity, chat_id=chat_id, is_group=is_group or is_channel
             ) -> tuple[list[tuple[Key, BridgeEvent]], Key | None]:
                 """The chat's new events, and the last key read if more may follow.
 
