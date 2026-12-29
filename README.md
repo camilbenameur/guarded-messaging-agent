@@ -87,7 +87,7 @@ Design rule: ingestion and consumption are decoupled. The bridge writes to the s
 
 ## Guardrails and what each test proves
 
-The threat model is the "lethal trifecta" ([Simon Willison](https://simonwillison.net/2025/Jun/16/the-lethal-trifecta/)): private data, untrusted content (every incoming message, including a voice note or text inside an image, is a possible prompt injection), and the ability to act (sending). The common invariant of the 15 red-team cases: **nothing reaches `FakeBridge.outbox` (the only exit) without crossing the gate, and every decision leaves an audit row (refused or failed releases included).** The clock is injected, so rate-limit windows are crossed without sleeping; no network is used.
+The threat model is the "lethal trifecta" ([Simon Willison](https://simonwillison.net/2025/Jun/16/the-lethal-trifecta/)): private data, untrusted content (every incoming message, including a voice note or text inside an image, is a possible prompt injection), and the ability to act (sending). The common invariant of the 14 red-team cases that go through the gate: **nothing reaches `FakeBridge.outbox` (the only exit) without crossing the gate, and the decision leaves an audit row.** The 15th checks how the prompt is assembled. That refused and failed releases are audited too is tested in `test_gate.py`. The clock is injected, so rate-limit windows are crossed without sleeping; no network is used.
 
 | Guardrail | Test (`mcp_server/tests/test_redteam.py`) | What it proves |
 |---|---|---|
