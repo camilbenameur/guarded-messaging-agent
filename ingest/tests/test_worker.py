@@ -1348,3 +1348,41 @@ def test_a_first_failure_is_stored_and_a_later_success_replaces_it(
     for hook, expected in ((failed, before), (good, after)):
         store.reset_processed(modality)  # type: ignore[arg-type]
         assert _derive(store, media_dir, hook)[1] == expected
+
+
+@pytest.mark.parametrize(
+    ("modality", "first", "second", "gone"),
+    [
+        ("audio", _OneStt(Transcript("oui", "fr", 0.9, 3.0)), _OneStt(Transcript("yes")), "fr"),
+        ("image", _OneVision(Caption("a sign", "EXIT 42")), _OneVision(Caption("a door")), "42"),
+    ],
+)
+def test_a_new_pass_leaves_no_metadata_of_the_old_one(
+    store: Store, media_dir: Path, modality: str, first: object, second: object, gone: str
+) -> None:
+    transport = {"mime": "x/y", "duration_s": 3, "caption": "look"}
+    path = media_dir / "m1"
+    path.write_bytes(b"data")
+    store.upsert_message(
+        Message(
+            id="m1",
+            chat_id="c",
+            sender_id="s",
+            ts=1,
+            direction="in",
+            modality=modality,  # type: ignore[arg-type]
+            content_text=f"[{'image' if modality == 'image' else 'voice note'}]",
+            media_path=str(path),
+            media_meta=transport,
+            processed=0,
+        )
+    )
+    _derive(store, media_dir, first)
+    assert gone in str(store.get_message("m1"))
+
+    store.reset_processed(modality)  # type: ignore[arg-type]
+    _derive(store, media_dir, second)
+
+    row = store.get_message("m1")
+    assert row is not None and gone not in str(row)
+    assert row["media_meta"] == {**transport, "kind": modality}

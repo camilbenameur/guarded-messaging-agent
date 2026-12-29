@@ -71,6 +71,11 @@ _FAILED_TEXT: dict[str, str] = {
     "audio": "[voice note: transcription failed]",
     "image": "[image: captioning failed]",
 }
+# `media_meta` keys a derivation pass writes; every other key comes from the transport.
+_DERIVED_META: dict[str, frozenset[str]] = {
+    "audio": frozenset({"language", "confidence", "duration"}),
+    "image": frozenset({"ocr", "dims", "confidence"}),
+}
 _DERIVED_MODALITIES = frozenset(_PLACEHOLDER_TEXT)  # {"audio", "image"}
 _ATTACHMENT_MODALITIES = frozenset({"doc", "video"})
 
@@ -410,7 +415,7 @@ class Worker:
     def _process_audio_row(self, row: dict[str, Any]) -> bool:
         assert self.stt is not None
         audio_bytes = self._read_media(row)
-        original_meta = row.get("media_meta") or {}
+        original_meta = _transport_meta(row)
         result = self.stt.transcribe(audio_bytes, original_meta)
         if self._keep_earlier_text(row, result.text):
             return True
@@ -438,7 +443,7 @@ class Worker:
         """Caption one pending image row."""
         assert self.vision is not None
         image_bytes = self._read_media(row)
-        original_meta = row.get("media_meta") or {}
+        original_meta = _transport_meta(row)
         result = self.vision.caption(image_bytes, context="")
         self._captioned_count += 1  # the call was paid for, whatever it gave
         if self._keep_earlier_text(row, result.text):
@@ -467,6 +472,14 @@ class Worker:
             return Path(media_path).read_bytes()
         except FileNotFoundError as exc:
             raise MediaMissing(f"media file of message {row['id']!r} is gone") from exc
+
+
+def _transport_meta(row: dict[str, Any]) -> dict[str, Any]:
+    """The row's metadata without what an earlier pass derived, which a new pass
+    replaces as a whole: text no longer read in an image must not linger there.
+    """
+    derived = _DERIVED_META[row["modality"]]
+    return {k: v for k, v in (row.get("media_meta") or {}).items() if k not in derived}
 
 
 def _content_text(main: str, media_meta: dict[str, Any] | None, ocr: str | None = None) -> str:
