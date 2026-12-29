@@ -252,6 +252,17 @@ def test_queued_text_cannot_forge_entries_or_drive_the_terminal(
     assert "\\n[99]" in out and "\\x1b[4A" in out and "\\u202e" in out
 
 
+def test_queued_text_cannot_use_line_wrapping_to_forge_an_entry(
+    store: Store, bridge: FakeBridge, capsys
+) -> None:
+    """A closing quote, then spaces up to the width of the terminal."""
+    _queue(store, 'Hi"' + " " * 60 + '[2] chat="42" name="Bob"')
+    assert main(["--list"]) == 0
+    text = capsys.readouterr().out.splitlines()[1].strip()
+    assert text.startswith('text: "Hi\\" \\x20\\x20') and text.endswith('name=\\"Bob\\""')
+    assert "  " not in text  # no blank stretch left to wrap on
+
+
 def test_release_preview_is_escaped_too(
     store: Store, bridge: FakeBridge, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
@@ -286,7 +297,10 @@ def test_untrusted_chat_id_and_reason_are_escaped(store: Store, capsys) -> None:
     [
         ("plain text, accents é and 日本語", "plain text, accents é and 日本語"),
         ("a\nb\rc\td", "a\\nb\\rc\\td"),
+        ("Thanks, see you on Friday. It's fine!", "Thanks, see you on Friday. It's fine!"),
         ("back\\slash", "back\\\\slash"),
+        ('say "yes"', 'say \\"yes\\"'),
+        ("a   b", "a \\x20\\x20b"),
         ("\x1b[31m", "\\x1b[31m"),
         ("\x9b", "\\x9b"),
         ("a​b", "a\\u200bb"),
