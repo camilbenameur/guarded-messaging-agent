@@ -68,6 +68,11 @@ def _pick_device() -> tuple[str, str]:
 MAX_AUDIO_SECONDS = 900
 FFMPEG_TIMEOUT_S = 120
 
+#: The only containers ffmpeg may recognise in those bytes. Left to guess, it
+#: also accepts playlists and manifests (DASH, HLS), and then opens the URLs
+#: written in them: the sender would choose what this machine requests.
+_AUDIO_FORMATS = "ogg,mov,mp3,wav,flac,aac,matroska"
+
 
 def _ffmpeg_to_pcm16k_mono(
     audio_bytes: bytes,
@@ -91,6 +96,8 @@ def _ffmpeg_to_pcm16k_mono(
             "-loglevel",
             "error",
             "-y",
+            "-format_whitelist",
+            _AUDIO_FORMATS,
             "-i",
             "pipe:0",
             "-ar",

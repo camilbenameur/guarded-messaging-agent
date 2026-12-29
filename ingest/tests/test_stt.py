@@ -26,7 +26,9 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import threading
 import unicodedata
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -243,6 +245,36 @@ def test_ffmpeg_that_runs_too_long_is_killed_and_transcribe_degrades(
     monkeypatch.setattr("ingest.stt._ffmpeg_to_pcm16k_mono", too_slow)
     result = WhisperSTT().transcribe(audio_bytes, {})
     assert result.text == FAILURE_TEXT and result.confidence == 0.0
+
+
+_DASH_MANIFEST = """<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT4S"
+     profiles="urn:mpeg:dash:profile:isoff-main:2011">
+<Period><AdaptationSet mimeType="audio/mp4"><Representation id="a" bandwidth="1000">
+<SegmentList duration="4"><Initialization sourceURL="{url}/init"/><SegmentURL media="{url}/1"/>
+</SegmentList></Representation></AdaptationSet></Period></MPD>"""
+
+
+def test_a_manifest_sent_as_a_voice_note_makes_no_request(stt_instance: WhisperSTT) -> None:
+    """Anyone can send a voice note, so its bytes must not choose a URL to fetch."""
+    hits: list[str] = []
+
+    class Recorder(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            hits.append(self.path)
+            self.send_error(404)
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Recorder) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        manifest = _DASH_MANIFEST.format(url=f"http://127.0.0.1:{server.server_port}")
+        result = stt_instance.transcribe(manifest.encode(), {})
+        server.shutdown()
+
+    assert hits == []
+    assert result.text == FAILURE_TEXT
 
 
 def test_a_model_load_failure_logs_its_cause(
