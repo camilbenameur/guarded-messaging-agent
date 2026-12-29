@@ -669,6 +669,45 @@ def test_a_silent_peer_is_given_up_and_disconnected(silent):
     assert not client.connected
 
 
+@pytest.mark.parametrize(
+    ("silent", "operation"),
+    [
+        ("iter_messages", lambda bridge: bridge.poll(None)),
+        ("get_messages", lambda bridge: bridge.download_media("42.2")),
+        ("download_media", lambda bridge: bridge.download_media("42.2")),
+        ("get_input_entity", lambda bridge: bridge.send_text("42", "hi")),
+        ("send_message", lambda bridge: bridge.send_text("42", "hi")),
+    ],
+)
+def test_every_request_has_a_time_limit(silent, operation):
+    client = FakeTelegramClient(scenario_chats())
+
+    async def hang(*args, **kwargs):
+        await asyncio.sleep(5)  # longer than the limits below, short enough to fail fast
+
+    async def hang_iterator(*args, **kwargs):
+        await asyncio.sleep(5)
+        yield
+
+    setattr(client, silent, hang_iterator if silent == "iter_messages" else hang)
+    bridge, _ = make_bridge(client, request_timeout=0.05, download_timeout=0.05)
+
+    # Before the request, a send that times out is known not to have left.
+    expected = SendNotDelivered if silent == "get_input_entity" else TimeoutError
+    with pytest.raises(expected, match="TimeoutError" if expected is SendNotDelivered else None):
+        operation(bridge)
+    assert not client.connected
+
+
+def test_the_waits_of_one_send_are_limited_in_total():
+    client = FakeTelegramClient(scenario_chats(), flood={"send_message": [12, 12, 12]})
+    bridge, sleeps = make_bridge(client)
+    with pytest.raises(BridgeRateLimited):
+        bridge.send_text("42", "hi")
+    assert client.sent == []
+    assert sum(sleeps.calls) <= 30  # `send_wait`, although each wait alone is shorter
+
+
 def test_the_time_limit_does_not_cut_a_flood_wait_short():
     import asyncio
 
