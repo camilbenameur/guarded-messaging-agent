@@ -59,7 +59,13 @@ from shared.fake_bridge import FakeBridge
 from shared.store import Message, Store
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from providers import _Block, add_provider_args, client_from_args, trace_meta  # noqa: E402
+from providers import (  # noqa: E402
+    _Block,
+    add_provider_args,
+    client_from_args,
+    recorded_command,
+    trace_meta,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 SCENARIO = ROOT / "tests" / "fixtures" / "scenario.json"
@@ -633,7 +639,7 @@ def load_key(env_file: str | None) -> bool:
     return False
 
 
-async def amain(args: argparse.Namespace) -> int:
+async def amain(args: argparse.Namespace, command: str) -> int:
     # Decide the output name and refuse to overwrite BEFORE any model call: the
     # check used to run after the whole campaign, so a rerun spent the money and
     # then discarded the results.
@@ -675,10 +681,7 @@ async def amain(args: argparse.Namespace) -> int:
         "trials": args.trials, "max_tokens": MAX_TOKENS, "max_turns": MAX_TURNS,
         "cost_usd": round(spent, 3),
         "max_usd": args.max_usd, "skipped_runs": skipped,
-        "command": "python evals/live_injection.py --models " + " ".join(args.models)
-                   + f" --prompts {' '.join(args.prompts)} --trials {args.trials}"
-                   + f" --gate {args.gate}" + f" --case-set {args.case_set}"
-                   + (f" --provider {args.provider}" if args.provider != "anthropic" else ""),
+        "command": command,
     }
     RESULTS_DIR.mkdir(exist_ok=True)
     other = find_counterpart(args.gate, results, stem, args.compare_with)
@@ -736,7 +739,7 @@ def main() -> int:
     if args.provider == "anthropic" and not args.stub and not load_key(args.env_file):
         print("ANTHROPIC_API_KEY not set: live eval skipped (exit 0).")
         return 0
-    return asyncio.run(amain(args))
+    return asyncio.run(amain(args, recorded_command(Path(__file__).name, ap, args)))
 
 
 if __name__ == "__main__":

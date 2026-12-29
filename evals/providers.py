@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shlex
 import urllib.parse
 from pathlib import Path
 from typing import Any
@@ -258,3 +259,29 @@ def trace_meta(args: Any) -> dict[str, Any]:
         meta |= {"temperature": args.temperature, "token_param": args.token_param,
                  "chat_template_kwargs": args.chat_template_kwargs}
     return meta
+
+
+# Written even at their default, because a default can change: `--case-set all` did.
+_ALWAYS_RECORDED = ("models", "prompts", "trials", "gate", "case_set", "max_usd")
+# They change neither the runs nor their number.
+_NOT_RECORDED = ("out", "overwrite", "compare_with", "concurrency", "env_file")
+
+
+def recorded_command(script: str, ap: Any, args: Any) -> str:
+    """The command that plays this campaign again, for the results files: every option
+    that changes it. The base URL is redacted; the key is only named by its variable.
+    """
+    words = ["python", f"evals/{script}"]
+    for action in ap._actions:
+        name = action.dest
+        value = getattr(args, name, None)
+        if name in _NOT_RECORDED or value is None or value is False:
+            continue
+        if name not in _ALWAYS_RECORDED and value == action.default:
+            continue
+        words.append(action.option_strings[0])
+        if name == "base_url":
+            value = redact_base_url(value)
+        if value is not True:
+            words += map(str, value) if isinstance(value, list) else [str(value)]
+    return shlex.join(words)

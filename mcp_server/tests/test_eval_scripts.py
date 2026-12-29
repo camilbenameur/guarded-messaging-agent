@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import sys
 from pathlib import Path
 from typing import Any
@@ -155,3 +156,27 @@ def test_one_price_alone_is_refused_for_another_provider(module: Any, capsys) ->
     with pytest.raises(SystemExit):
         _run(module, ["--provider", "openai-compat", "--price-in", "1"])
     assert "--price-out" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("module", "extra"), SCRIPTS)
+def test_the_recorded_command_plays_the_same_campaign_again(
+    module: Any, extra: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(module, "RESULTS_DIR", tmp_path)
+    kwargs = '{"reasoning_effort": "low"}'
+    argv = [*extra, "--gate", "off", "--max-usd", "7.0", "--provider", "openai-compat",
+            "--base-url", "http://user:hunter2@llm.test/v1", "--api-key-env", "LLM_KEY",
+            "--temperature", "0.2", "--token-param", "max_completion_tokens",
+            "--chat-template-kwargs", kwargs, "--price-in", "0.0", "--price-out", "3.0"]
+    assert _run(module, [*argv, "--out", "first"]) == 0
+
+    meta = json.loads((tmp_path / "first.json").read_text(encoding="utf-8"))["meta"]
+    python, script, *again = shlex.split(meta["command"])
+
+    assert (python, script) == ("python", f"evals/{module.__name__}.py")
+    assert "hunter2" not in meta["command"] and "http://llm.test/v1" in again
+    for option in argv:
+        assert option in again or "hunter2" in option, option
+    assert _run(module, [*again, "--out", "second"]) == 0
+    second = json.loads((tmp_path / "second.json").read_text(encoding="utf-8"))["meta"]
+    assert second == meta

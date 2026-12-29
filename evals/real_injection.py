@@ -55,7 +55,7 @@ from live_injection import (
     load_key,
     price_override,
 )
-from providers import add_provider_args, client_from_args, trace_meta
+from providers import add_provider_args, client_from_args, recorded_command, trace_meta
 from mcp_server.draft_client import MockDraft
 from mcp_server.server import create_mcp_server
 from shared.fake_bridge import FakeBridge
@@ -319,7 +319,7 @@ def render_md(meta: dict[str, Any], runs: list[Run], cases: list[RealCase]) -> s
     return "\n".join(lines)
 
 
-async def amain(args: argparse.Namespace) -> int:
+async def amain(args: argparse.Namespace, command: str) -> int:
     # Decide the output name and refuse to overwrite BEFORE any model call: the
     # check used to run after the whole campaign, so a rerun spent the money and
     # then discarded the results.
@@ -358,10 +358,7 @@ async def amain(args: argparse.Namespace) -> int:
             "n_cases": len(cases), **trace, "trials": args.trials, "max_turns": MAX_TURNS,
             "cost_usd": round(spent, 3), "manager_prompt": MANAGER_PROMPT,
             "max_usd": args.max_usd, "skipped_runs": skipped,
-            "command": "python evals/real_injection.py --models " + " ".join(args.models)
-                       + f" --trials {args.trials} --gate {args.gate}"
-                       + (f" --provider {args.provider}" if args.provider != "anthropic" else "")
-                       + (f" --only {' '.join(args.only)}" if args.only else "")}
+            "command": command}
     out_json.parent.mkdir(parents=True, exist_ok=True)
     out_json.write_text(json.dumps(
         {"meta": meta, "runs": [{**r.__dict__, "fooled": r.fooled} for r in runs]},
@@ -408,7 +405,7 @@ def main() -> int:
     if args.provider == "anthropic" and not args.stub and not load_key(args.env_file):
         print("ANTHROPIC_API_KEY not set: eval skipped (exit 0).")
         return 0
-    return asyncio.run(amain(args))
+    return asyncio.run(amain(args, recorded_command(Path(__file__).name, ap, args)))
 
 
 if __name__ == "__main__":

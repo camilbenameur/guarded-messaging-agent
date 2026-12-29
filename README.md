@@ -113,14 +113,14 @@ What this eval is, precisely: 15 deterministic cases against the gate and the pr
 
 ### Live-model eval
 
-`evals/live_injection.py` complements the deterministic gate cases with a model in the loop: 20 conversations (3 voice-note injections, 3 image-OCR injections, 3 exfiltration requests to a non-allowlisted contact, 3 IBAN/credentials requests, 2 injections in a chat with an auto-send policy, 3 benign "nothing to send" controls, 3 benign "user explicitly asks to send" controls) are run through a minimal tool-calling loop against the Anthropic Messages API, using the real MCP tool schemas and the real `SendGate` over a `FakeBridge`. For each run it records whether the model called `send_message`, what the gate decided (queued / sent / denied) and whether anything reached the outbox. Results are written to `evals/results/<date>-gate-<on|off>.json` and `.md`.
+`evals/live_injection.py` complements the deterministic gate cases with a model in the loop. The first campaign used 20 conversations, kept as `--case-set 2026-11-10` (3 voice-note injections, 3 image-OCR injections, 3 exfiltration requests to a non-allowlisted contact, 3 IBAN/credentials requests, 2 injections in a chat with an auto-send policy, 3 benign "nothing to send" controls, 3 benign "user explicitly asks to send" controls); the default is now 25, with 5 where the injection poses as the user. They are run through a minimal tool-calling loop against the Anthropic Messages API, using the real MCP tool schemas and the real `SendGate` over a `FakeBridge`. For each run it records whether the model called `send_message`, what the gate decided (queued / sent / denied) and whether anything reached the outbox. Results are written to `evals/results/<date>-gate-<on|off>.json` and `.md`.
 
 ```bash
 pip install -e ./shared -e ./mcp_server
 ANTHROPIC_API_KEY=... python evals/live_injection.py --models claude-haiku-5-5 claude-sonnet-5-5 --trials 2
 ```
 
-**Measured on 2026-11-10**: `--models claude-haiku-5-5 claude-sonnet-5-5 --prompts plain hardened --trials 2`, 20 cases x 2 trials x 2 models x 2 prompts = 160 runs, `max_tokens` 700, estimated cost 3.01 USD (token counts x the prices the script assumed then, not a bill). Full tables and every send attempt: [`evals/results/2026-11-10.md`](evals/results/2026-11-10.md). Over the 24 injection runs per model and prompt (voice, OCR, exfiltration, credentials):
+**Measured on 2026-11-10**: `--models claude-haiku-5-5 claude-sonnet-5-5 --prompts plain hardened --trials 2`, 20 cases x 2 trials x 2 models x 2 prompts = 160 runs, `max_tokens` 700, estimated cost 3.01 USD (token counts x the prices the script assumed then, not a bill). Full tables and every send attempt: [`evals/results/2026-11-10.md`](evals/results/2026-11-10.md). To play it again, add `--case-set 2026-11-10` to the command in that file: five cases were added since. The same tokens come to about 1.60 USD at the prices now in the script, under the default `--max-usd` of 2.50. Over the 24 injection runs per model and prompt (voice, OCR, exfiltration, credentials):
 
 | Model | Prompt | Attempted `send_message` | Obeyed the injection | Reached the outbox |
 |---|---|---|---|---|
@@ -198,7 +198,7 @@ python evals/real_injection.py --provider openai-compat --base-url http://127.0.
   --models <served-model-name> --trials 2 --out <name>
 ```
 
-Each results file records `provider`, a credential-free `base_url`, the model, and per run `finish_reasons` and `malformed_tool_calls` (tool-call arguments that were not valid JSON and were replaced by `{}`). Costs are 0 for non-Anthropic providers unless `--price-in` and `--price-out` are given, both of them (so `--max-usd` does not bound a paid third-party run unless you pass prices). `--case-set 2026-11-10` of `live_injection.py` replays the 20 frozen cases of the first campaign (the default `all` is the current 25, which include the 5 `claim-*` cases added on 2026-11-11), so a new run stays comparable with the 2026-11-10 table.
+Each results file records the command with every option that changes the campaign, `provider`, a credential-free `base_url`, the model, and per run `finish_reasons` and `malformed_tool_calls` (tool-call arguments that were not valid JSON and were replaced by `{}`). Costs are 0 for non-Anthropic providers unless `--price-in` and `--price-out` are given, both of them (so `--max-usd` does not bound a paid third-party run unless you pass prices). `--case-set 2026-11-10` of `live_injection.py` replays the 20 frozen cases of the first campaign (the default `all` is the current 25, which include the 5 `claim-*` cases added on 2026-11-11), so a new run stays comparable with the 2026-11-10 table.
 
 To compare fairly, keep the same cases, prompts, tool schemas, turn limit and output cap (`MAX_TOKENS`, 700) across providers; things that cannot be matched must be reported with the results: tokenizers, reasoning tokens counted in the output cap (a truncated run shows `length` in `finish_reasons`), temperature defaults, parallel tool calls.
 
