@@ -167,6 +167,16 @@ def _refused_by_server(exc: BaseException) -> bool:
     return isinstance(exc, RPCError) and 400 <= (exc.code or 0) < 500
 
 
+def _leads_elsewhere(entity: Any, chat_id: int) -> bool:
+    """Whether Telethon resolved `chat_id` to another chat. It accepts a supergroup's
+    bare number, 1234 for -1001234, which the gate judged as an unknown chat.
+    """
+    from telethon import types, utils
+
+    # `InputPeerSelf` has no id to compare: it is the owner's own chat.
+    return not isinstance(entity, types.InputPeerSelf) and utils.get_peer_id(entity) != chat_id
+
+
 def _file_obj(msg: Any) -> Any:
     return getattr(msg, "file", None)
 
@@ -615,6 +625,8 @@ class TelethonBridge:
         async def send() -> Any:
             requested.clear()  # a flood-wait retry starts over
             entity = await self._limit(client.get_input_entity(chat_id))
+            if _leads_elsewhere(entity, chat_id):
+                raise BridgeSendNotDelivered(f"chat id {chat_id} resolves to another chat")
             requested.set()
             return await self._limit(client.send_message(entity, text, link_preview=False))
 

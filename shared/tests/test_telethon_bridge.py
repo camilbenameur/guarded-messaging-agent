@@ -427,6 +427,39 @@ def test_send_text_validates_input():
     assert client.sent == []
 
 
+@pytest.mark.parametrize(
+    ("chat_id", "peer", "sent"),
+    [
+        ("1234567890", "channel", False),  # the bare number of a supergroup
+        ("-1001234567890", "channel", True),
+        ("-42", "chat", True),
+        ("42", "user", True),
+        ("42", "self", True),
+    ],
+)
+def test_a_send_goes_only_to_the_chat_it_names(chat_id, peer, sent):
+    types = pytest.importorskip("telethon.tl.types")
+    peers = {
+        "channel": types.InputPeerChannel(channel_id=1234567890, access_hash=1),
+        "chat": types.InputPeerChat(chat_id=42),
+        "user": types.InputPeerUser(user_id=42, access_hash=1),
+        "self": types.InputPeerSelf(),
+    }
+
+    class Resolves(FakeTelegramClient):
+        async def get_input_entity(self, asked):
+            return peers[peer]
+
+    client = Resolves([])
+    bridge, _ = make_bridge(client)
+    if sent:
+        bridge.send_text(chat_id, "hi")
+    else:
+        with pytest.raises(SendNotDelivered, match=chat_id):
+            bridge.send_text(chat_id, "hi")
+    assert client.sent == ([(peers[peer], "hi")] if sent else [])
+
+
 def test_nothing_marks_messages_read_and_only_allowed_calls_are_made():
     client = FakeTelegramClient(scenario_chats())
     client.chats[42].messages[1].payload = b"audio"
