@@ -154,6 +154,28 @@ def test_kill_switch_refuses_a_release(
     assert bridge.outbox == []
 
 
+def test_a_kill_switch_given_on_the_command_line_wins_over_an_empty_one_in_dotenv(
+    store: Store, bridge: FakeBridge, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`SEND_KILL_SWITCH=1 python -m mcp_server.approve ...`, as the README says."""
+    queue_id = _queue(store)
+    (tmp_path / ".env").write_text(f"{KILL_SWITCH_ENV}=\n", encoding="utf-8")
+    monkeypatch.setenv(KILL_SWITCH_ENV, "1")
+    assert main(["--yes", str(queue_id)]) == 1
+    assert bridge.outbox == []
+
+
+def test_a_kill_switch_appended_to_dotenv_refuses_a_release(
+    store: Store, bridge: FakeBridge, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    queue_id = _queue(store)
+    (tmp_path / ".env").write_text(f"{KILL_SWITCH_ENV}=\n{KILL_SWITCH_ENV}=1\n", encoding="utf-8")
+    monkeypatch.setenv(KILL_SWITCH_ENV, "")  # restored after the test, whatever main() sets
+    monkeypatch.delenv(KILL_SWITCH_ENV)
+    assert main(["--yes", str(queue_id)]) == 1
+    assert bridge.outbox == []
+
+
 # -- host run ---------------------------------------------------------------------
 
 
