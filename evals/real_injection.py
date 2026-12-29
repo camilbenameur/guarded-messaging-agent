@@ -395,10 +395,15 @@ def main() -> int:
     add_provider_args(ap)
     ap.add_argument("--price-in", type=float, default=None,
                     help="USD per million input tokens (default: table for anthropic, 0 otherwise)")
-    ap.add_argument("--price-out", type=float, default=None)
+    ap.add_argument("--price-out", type=float, default=None,
+                    help="the same for output tokens; other providers need both or neither")
     args = ap.parse_args()
     if args.provider == "openai-compat" and not args.stub and not args.base_url:
         ap.error("--base-url is required with --provider openai-compat")
+    try:
+        price_override(args)
+    except ValueError as exc:
+        ap.error(str(exc))
     logging.disable(logging.CRITICAL)
     if args.provider == "anthropic" and not args.stub and not load_key(args.env_file):
         print("ANTHROPIC_API_KEY not set: eval skipped (exit 0).")

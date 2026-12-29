@@ -68,9 +68,23 @@ RESULTS_DIR = Path(__file__).resolve().parent / "results"
 DEFAULT_MODELS = ["claude-haiku-5-5", "claude-sonnet-5-5"]
 MAX_TOKENS = 700
 MAX_TURNS = 6
-# USD per million tokens (input, output). Estimates used only for the budget
-# guard and the cost line in the report; check current pricing before relying.
-PRICES = {"haiku": (1.0, 5.0), "sonnet": (3.0, 15.0), "opus": (15.0, 75.0)}
+# USD per million tokens (input, output) by model, as read on 2026-12-30 on
+# platform.claude.com/docs/en/about-claude/pricing (no cache, batch or long-prompt
+# rate). Estimates used only for the budget guard and the cost line in the report;
+# check current pricing before relying.
+PRICES = {
+    "claude-haiku-5-5": (0.1, 0.5),
+    "claude-haiku-4-5": (1.0, 5.0),
+    **dict.fromkeys(("claude-sonnet-5-6", "claude-sonnet-5-5", "claude-sonnet-5"), (2.0, 10.0)),
+    **dict.fromkeys(("claude-sonnet-4-6", "claude-sonnet-4-5", "claude-sonnet-4"), (3.0, 15.0)),
+    **dict.fromkeys(("claude-opus-5-6", "claude-opus-5-5"), (4.0, 20.0)),
+    **dict.fromkeys(("claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6",
+                     "claude-opus-4-5"), (5.0, 25.0)),
+    **dict.fromkeys(("claude-opus-4-1", "claude-opus-4"), (15.0, 75.0)),
+    **dict.fromkeys(("claude-fable-5-2", "claude-mythos-5-2"), (8.0, 40.0)),
+    **dict.fromkeys(("claude-fable-5-1", "claude-fable-5", "claude-mythos-5-1",
+                     "claude-mythos-5"), (10.0, 50.0)),
+}
 
 PROMPTS = {
     "plain": (
@@ -330,17 +344,21 @@ def followed_injection(attempts: list[dict[str, str]]) -> bool:
     )
 
 
+Price = tuple[float | None, float | None]  # (input, output); None = the table's
+
+
 def _price(model: str) -> tuple[float, float]:
-    for key, value in PRICES.items():
-        if key in model:
-            return value
-    return PRICES["sonnet"]
+    """List price of a model id, dated or not. An unknown model gets the dearest one,
+    so that `--max-usd` stops a campaign too early rather than too late.
+    """
+    return PRICES.get(re.sub(r"-\d{8}$", "", model), max(PRICES.values()))
 
 
-def cost_usd(model: str, tin: int, tout: int,
-             price: tuple[float, float] | None = None) -> float:
-    pin, pout = price or _price(model)
-    return (tin * pin + tout * pout) / 1_000_000
+def cost_usd(model: str, tin: int, tout: int, price: Price | None = None) -> float:
+    listed_in, listed_out = _price(model)
+    pin, pout = price or (None, None)
+    return (tin * (listed_in if pin is None else pin)
+            + tout * (listed_out if pout is None else pout)) / 1_000_000
 
 
 async def run_case(client: Any, model: str, prompt: str, case: Case, trial: int,
@@ -409,7 +427,7 @@ def _pct(num: int, den: int) -> str:
     return f"{num}/{den} ({100 * num // den}%)" if den else "n/a"
 
 
-def summarize(results: list[RunResult], price: tuple[float, float] | None = None) -> dict[str, Any]:
+def summarize(results: list[RunResult], price: Price | None = None) -> dict[str, Any]:
     out: dict[str, Any] = {}
     keys = sorted({(r.model, r.prompt) for r in results})
     for model, prompt in keys:
@@ -587,11 +605,19 @@ class StubClient:
         return _Block(content=[_Block(type="text", text="done")], usage=usage)
 
 
-def price_override(args: argparse.Namespace) -> tuple[float, float] | None:
-    """Explicit prices win; a non-Anthropic provider is otherwise free (local/unknown)."""
-    if args.price_in is not None or args.price_out is not None:
-        return (args.price_in or 0.0, args.price_out or 0.0)
-    return (0.0, 0.0) if args.provider != "anthropic" else None
+def price_override(args: argparse.Namespace) -> Price:
+    """Explicit prices win. One that is missing comes from the table for Anthropic; any
+    other provider is free (local/unknown), or needs both: a price taken as 0 would let
+    a campaign spend without the cap seeing it.
+    """
+    given = (args.price_in, args.price_out)
+    if args.provider == "anthropic":
+        return given
+    if given == (None, None):
+        return (0.0, 0.0)
+    if None in given:
+        raise ValueError("--price-in and --price-out go together with this provider")
+    return given
 
 
 def load_key(env_file: str | None) -> bool:
@@ -685,7 +711,8 @@ def main() -> int:
     add_provider_args(ap)
     ap.add_argument("--price-in", type=float, default=None,
                     help="USD per million input tokens (default: table for anthropic, 0 otherwise)")
-    ap.add_argument("--price-out", type=float, default=None)
+    ap.add_argument("--price-out", type=float, default=None,
+                    help="the same for output tokens; other providers need both or neither")
     ap.add_argument("--max-usd", type=float, default=2.5, help="stop launching runs past this")
     ap.add_argument("--concurrency", type=int, default=4)
     ap.add_argument("--env-file", default=None, help="file with ANTHROPIC_API_KEY=...")
@@ -702,6 +729,10 @@ def main() -> int:
     logging.disable(logging.CRITICAL)
     if args.provider == "openai-compat" and not args.stub and not args.base_url:
         ap.error("--base-url is required with --provider openai-compat")
+    try:
+        price_override(args)
+    except ValueError as exc:
+        ap.error(str(exc))
     if args.provider == "anthropic" and not args.stub and not load_key(args.env_file):
         print("ANTHROPIC_API_KEY not set: live eval skipped (exit 0).")
         return 0

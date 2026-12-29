@@ -7,6 +7,7 @@ client (scripted, no API call), with `run_case` replaced by a tripwire.
 
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 from pathlib import Path
@@ -114,3 +115,43 @@ def test_a_campaign_cut_by_the_spending_cap_says_so_and_fails(
     assert "2 of 3 planned runs were skipped" in (tmp_path / "cut.md").read_text(encoding="utf-8")
     meta = json.loads((tmp_path / "cut.json").read_text(encoding="utf-8"))["meta"]
     assert meta["skipped_runs"] == 2
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        ("claude-haiku-5-5", 0.1 + 0.5),
+        ("claude-haiku-4-5-20251001", 1 + 5),  # a dated id is the same model
+        ("claude-sonnet-5-5", 2 + 10),
+        ("claude-opus-5-6", 4 + 20),
+        ("claude-opus-9", 15 + 75),  # unknown: the dearest, so the cap cuts early
+    ],
+)
+def test_the_spending_cap_counts_the_price_of_each_model(model: str, expected: float) -> None:
+    assert li.cost_usd(model, 1_000_000, 1_000_000) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    ("provider", "price_in", "price_out", "expected"),
+    [
+        ("anthropic", None, None, 2 + 10),
+        ("anthropic", 7.0, None, 7 + 10),
+        ("anthropic", None, 7.0, 2 + 7),
+        ("anthropic", 0.0, 0.0, 0),
+        ("openai-compat", None, None, 0),
+        ("openai-compat", 1.0, 3.0, 4),
+    ],
+)
+def test_a_price_left_out_is_not_taken_as_zero(
+    provider: str, price_in: float | None, price_out: float | None, expected: float
+) -> None:
+    args = argparse.Namespace(provider=provider, price_in=price_in, price_out=price_out)
+    cost = li.cost_usd("claude-sonnet-5-5", 1_000_000, 1_000_000, li.price_override(args))
+    assert cost == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("module", [li, ri], ids=["live_injection", "real_injection"])
+def test_one_price_alone_is_refused_for_another_provider(module: Any, capsys) -> None:
+    with pytest.raises(SystemExit):
+        _run(module, ["--provider", "openai-compat", "--price-in", "1"])
+    assert "--price-out" in capsys.readouterr().err
