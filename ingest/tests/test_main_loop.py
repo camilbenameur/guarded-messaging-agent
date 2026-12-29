@@ -16,6 +16,14 @@ from ingest.__main__ import cursor_key_for, main, run
 from ingest.worker import Transcript, Worker
 
 
+@pytest.fixture(autouse=True)
+def _no_developer_dotenv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`main()` loads `.env` from the current directory: keep a real one (API
+    key, Telegram credentials) out of the test process.
+    """
+    monkeypatch.chdir(tmp_path)
+
+
 class FlakyWorker:
     def __init__(self, outcomes):
         self.outcomes = list(outcomes)
@@ -208,3 +216,37 @@ def test_an_unreadable_caption_cap_stops_the_worker(start, monkeypatch, capsys, 
     assert entry.main([]) == 2
     err = capsys.readouterr().err
     assert err.startswith("error: MAX_CAPTION_IMAGES must be a whole number") and cap in err
+
+
+# -- without Docker -----------------------------------------------------------------
+
+
+def test_settings_come_from_dotenv_in_the_current_directory(start, tmp_path, monkeypatch):
+    (tmp_path / ".env").write_text("BRIDGE=telegram\nWHISPER_MODEL=tiny\n", encoding="utf-8")
+    monkeypatch.setenv("WHISPER_MODEL", "base")  # already set: it wins over the file
+    monkeypatch.setenv("BRIDGE", "")  # restored after the test, whatever main() sets
+    monkeypatch.delenv("BRIDGE")
+    built = []
+    monkeypatch.setattr(entry, "run", lambda worker, interval: built.append(worker))
+    assert entry.main([]) == 0
+    assert built[0].cursor_key == "telegram"
+    assert built[0].stt.model_name == "base"
+
+
+@pytest.mark.parametrize("variable", ["STORE_DB_PATH", "MEDIA_DIR"])
+def test_a_path_that_cannot_be_used_names_its_variable(
+    start, tmp_path, monkeypatch, capsys, variable
+):
+    (tmp_path / "file").write_text("not a folder", encoding="utf-8")
+    monkeypatch.setenv("BRIDGE", "fake")
+    monkeypatch.setenv(variable, str(tmp_path / "file" / "below"))
+    assert entry.main([]) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("error: ") and f"Fix: set {variable}" in err
+
+
+def test_reprocess_names_the_variable_of_a_store_it_cannot_open(tmp_path, monkeypatch, capsys):
+    (tmp_path / "file").write_text("not a folder", encoding="utf-8")
+    monkeypatch.setenv("STORE_DB_PATH", str(tmp_path / "file" / "m.db"))
+    assert main(["--reprocess", "audio"]) == 2
+    assert "Fix: set STORE_DB_PATH" in capsys.readouterr().err

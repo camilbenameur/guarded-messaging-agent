@@ -262,6 +262,10 @@ Optional. Everything above works without it. This reads **your own account's** c
    pip install -e "./shared[telegram]"
    python -m shared.telegram_login
    ```
+   and start the worker from the same directory. It reads `.env` there; the two paths default to the container's `/store` and `/media`:
+   ```bash
+   STORE_DB_PATH="$PWD/data/store/messages.db" MEDIA_DIR="$PWD/data/media" python -m ingest
+   ```
    If the code never arrives, see [Limits](#limits) (QR login).
 4. If you ran the stack with the default fake bridge first, its synthetic chats are still in the store (Telegram ingests anyway: each bridge keeps its own position). To start clean, run `docker compose down` and delete `./data/store` and `./data/media` (on Linux Docker created them as root: `sudo rm -rf data/store data/media`).
 5. Start the stack: `docker compose up -d --build`. The worker (`python -m ingest`) polls every `INGEST_INTERVAL` seconds (default 30); the first poll looks back `TELEGRAM_BACKFILL_DAYS` (default 7). Queued sends are listed and released from inside the `mcp` container: `docker compose exec mcp python -m mcp_server.approve --list`, then `docker compose exec mcp python -m mcp_server.approve <id>`. The console prints the chat and the full text, escaped (queued text comes from a model or from other people, so control characters and newlines are shown as `\x1b` and `\n`, never interpreted), and asks `[y/N]` before it sends; in a script or without a terminal, pass `--yes`. Use `docker compose exec` with a terminal (not `-T`) to get the question. Without Docker, run `STORE_DB_PATH=<your store> python -m mcp_server.approve <id>` from the repo root: it reads `.env` there, and the store otherwise defaults to `/store/messages.db`. Give `STORE_DB_PATH` on the command line rather than in `.env`, which the containers read too.
