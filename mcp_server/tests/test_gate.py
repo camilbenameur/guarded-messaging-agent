@@ -660,3 +660,35 @@ def test_a_repeat_is_held_for_an_hour_after_the_send_was_attempted(
     gate.request_send("chat-1", "see you")
 
     assert len(bridge.outbox) == (1 if held else 2)
+
+
+# -- a queue change and its audit row are one transaction ------------------------------
+
+
+def test_a_request_that_cannot_be_audited_leaves_nothing_to_release(
+    gate: SendGate, store: Store
+) -> None:
+    _break_inserts(store, "audit_log")
+    with pytest.raises(sqlite3.Error):  # the agent sees an error, and may ask again
+        gate.request_send("chat-1", "hello")
+    assert store.list_queued_sends(status=None) == []
+
+
+def test_a_rejection_that_cannot_be_audited_leaves_the_row_pending(
+    gate: SendGate, store: Store
+) -> None:
+    queue_id = _queued(gate)
+    _break_inserts(store, "audit_log")
+    with pytest.raises(sqlite3.Error):
+        gate.reject(queue_id)
+    row = store.get_queued_send(queue_id)
+    assert row is not None and (row["status"], row["resolved_ts"]) == ("pending", None)
+
+
+def test_a_failed_release_that_cannot_be_audited_is_not_offered_again(store: Store) -> None:
+    gate = SendGate(store, bridge=_FailingBridge(), clock=lambda: float(BASE_TS + 1000))
+    queue_id = _queued(gate)
+    _break_inserts(store, "audit_log")
+    with pytest.raises(sqlite3.Error):
+        gate.approve(queue_id)
+    assert gate.list_pending() == []

@@ -624,7 +624,8 @@ class Store:
     ) -> int:
         """Park a send request as `status='pending'` and return its queue id.
         Only `mcp_server.gate.SendGate` writes here — the queue is the
-        human-approval half of the send gate.
+        human-approval half of the send gate. The `send_queued` audit row is
+        written in the same transaction: neither exists without the other.
         """
         row_ts = int(time.time()) if ts is None else ts
         with self._cursor() as cur:
@@ -637,6 +638,8 @@ class Store:
             )
             lastrowid = cur.lastrowid
             assert lastrowid is not None  # INSERT always assigns a rowid
+            payload = {"text": text, "reason": reason, "queue_id": lastrowid}
+            self._insert_audit(cur, "send_queued", chat_id, payload, None, row_ts)
             return lastrowid
 
     def get_queued_send(self, queue_id: int) -> dict[str, Any] | None:
@@ -684,10 +687,13 @@ class Store:
             )
             return cur.rowcount > 0
 
-    def release_queued_send(self, queue_id: int) -> bool:
+    def release_queued_send(
+        self, queue_id: int, chat_id: str, payload: dict[str, Any], ts: int
+    ) -> bool:
         """Undo a claim after the bridge raised: `sending` -> `pending`, so a
-        human can retry. A row that crashed mid-send is left in `sending` and
-        is never retried automatically (it may have been delivered).
+        human can retry, and audit the failed attempt. A row that crashed
+        mid-send is left in `sending` and is never retried automatically (it may
+        have been delivered).
         """
         with self._cursor() as cur:
             cur.execute(
@@ -695,34 +701,28 @@ class Store:
                 "WHERE id = ? AND status = 'sending'",
                 (queue_id,),
             )
-            return cur.rowcount > 0
+            released = cur.rowcount > 0
+            if released:
+                self._insert_audit(cur, "send_failed", chat_id, payload, None, ts)
+            return released
 
-    def resolve_queued_send(
-        self,
-        queue_id: int,
-        status: str,
-        approved_by: str | None = None,
-        sent_message_id: str | None = None,
-        ts: int | None = None,
-        from_status: str = "pending",
+    def reject_queued_send(
+        self, queue_id: int, chat_id: str, payload: dict[str, Any], rejected_by: str, ts: int
     ) -> bool:
-        """Transition one queue row from `from_status` (default `'pending'`;
-        a released send is finalized from `'sending'`) to `status`
-        ('approved' | 'rejected'). The `AND status = ?` guard makes the
-        transition atomic: a row is resolved at most once; returns False if
-        it was in another state (or the id is unknown).
+        """Discard one pending row and audit it. The `AND status = 'pending'`
+        guard makes the transition atomic: a row is resolved at most once;
+        returns False if it was in another state (or the id is unknown).
         """
-        row_ts = int(time.time()) if ts is None else ts
         with self._cursor() as cur:
             cur.execute(
-                """
-                UPDATE send_queue
-                SET status = ?, approved_by = ?, sent_message_id = ?, resolved_ts = ?
-                WHERE id = ? AND status = ?
-                """,
-                (status, approved_by, sent_message_id, row_ts, queue_id, from_status),
+                "UPDATE send_queue SET status = 'rejected', approved_by = ?, resolved_ts = ? "
+                "WHERE id = ? AND status = 'pending'",
+                (rejected_by, ts, queue_id),
             )
-            return cur.rowcount > 0
+            rejected = cur.rowcount > 0
+            if rejected:
+                self._insert_audit(cur, "send_rejected", chat_id, payload, rejected_by, ts)
+            return rejected
 
     # -- in-flight sends --------------------------------------------------------
     # A send is recorded as a `sending` row *before* the bridge is called, and

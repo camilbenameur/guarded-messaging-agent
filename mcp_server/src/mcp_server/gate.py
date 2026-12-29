@@ -19,12 +19,14 @@ Outcomes of `SendGate.request_send`:
   a malformed policy (fail closed), or a request the caller knows could never
   be sent (`SendGate.refuse_request`).
 
-Durability: a send is written to `send_queue` as ``sending`` before the bridge
-is called, and closed with its audit row in one transaction. If that fails, or
-the process dies, the row stays ``sending``: never sent again, and an auto send
-still counts against the rate limit. For an hour after such a send, automatic or
-released by a human, a new request with the same text for the same chat is queued
-instead of going out on its own, and its reason warns the approver.
+Durability: a change of the queue and its audit row are one transaction, so a
+request that raises left no copy to release. A send is written to `send_queue` as
+``sending`` before the bridge is called, and closed with its audit row in the same
+way. If that fails, or the process dies, the row stays ``sending``: never sent
+again, and an auto send still counts against the rate limit. For an hour after such
+a send, automatic or released by a human, a new request with the same text for the
+same chat is queued instead of going out on its own, and its reason warns the
+approver.
 
 Concurrency: `approve` claims a queue row with a compare-and-set
 (`pending` -> `sending`) before calling the bridge, so two approvers can never
@@ -70,8 +72,6 @@ logger = logging.getLogger(__name__)
 #: human-approved releases — regardless of any per-chat policy.
 KILL_SWITCH_ENV = "SEND_KILL_SWITCH"
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
-
-QUEUE_STATUS_REJECTED = "rejected"
 
 #: How long an unclosed send keeps the same text from leaving on its own.
 UNCLOSED_WINDOW_S = 3600
@@ -287,16 +287,11 @@ class SendGate:
         try:
             message_id = self._bridge.send_text(row["chat_id"], row["text"])
         except SendNotDelivered as exc:  # the row goes back to pending; retry later
-            self._store.release_queued_send(queue_id)
             logger.warning("gate.bridge_error", extra={"queue_id": queue_id, "error": str(exc)})
-            return self._refuse(
-                "send_failed",
-                queue_id,
-                row,
-                f"bridge failed ({type(exc).__name__}: {exc}); row stays pending",
-                now,
-                approved_by,
-            )
+            reason = f"bridge failed ({type(exc).__name__}: {exc}); row stays pending"
+            payload = {"queue_id": queue_id, "reason": reason, "attempted_by": approved_by}
+            self._store.release_queued_send(queue_id, row["chat_id"], payload, now)
+            return GateResult(status="denied", reason=reason, queue_id=queue_id)
         except Exception as exc:  # it may have left: the row stays `sending`
             logger.error("gate.delivery_unknown", extra={"queue_id": queue_id, "error": str(exc)})
             return self._refuse(
@@ -343,9 +338,8 @@ class SendGate:
                 now,
                 rejected_by,
             )
-        if not self._store.resolve_queued_send(
-            queue_id, QUEUE_STATUS_REJECTED, approved_by=rejected_by, ts=now
-        ):
+        payload = {"text": row["text"], "queue_id": queue_id}
+        if not self._store.reject_queued_send(queue_id, row["chat_id"], payload, rejected_by, now):
             return self._refuse(
                 "reject_denied",
                 queue_id,
@@ -354,13 +348,6 @@ class SendGate:
                 now,
                 rejected_by,
             )
-        self._store.append_audit(
-            "send_rejected",
-            row["chat_id"],
-            {"text": row["text"], "queue_id": queue_id},
-            approved_by=rejected_by,
-            ts=now,
-        )
         return GateResult(status="rejected", reason=f"rejected by {rejected_by}", queue_id=queue_id)
 
     def list_pending(self) -> list[dict[str, Any]]:
@@ -404,13 +391,6 @@ class SendGate:
                 "delivered; check the chat before releasing"
             )
         queue_id = self._store.enqueue_send(chat_id, text, reason=reason, ts=now)
-        self._store.append_audit(
-            "send_queued",
-            chat_id,
-            {"text": text, "reason": reason, "queue_id": queue_id},
-            approved_by=None,
-            ts=now,
-        )
         logger.info("gate.queued", extra={"chat_id": chat_id, "queue_id": queue_id})
         return GateResult(status="queued", reason=reason, queue_id=queue_id)
 

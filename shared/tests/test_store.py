@@ -323,18 +323,19 @@ def test_claim_queued_send_is_a_single_winner_compare_and_set(tmp_path) -> None:
     assert store.claim_queued_send(queue_id) is False  # already claimed
     assert store.get_queued_send(queue_id)["status"] == "sending"
     # a claimed row cannot be rejected, nor claimed again, nor listed as pending
-    assert store.resolve_queued_send(queue_id, "rejected", approved_by="h") is False
+    assert store.reject_queued_send(queue_id, "c1", {}, "h", 2) is False
     assert store.list_queued_sends() == []
 
-    assert store.release_queued_send(queue_id) is True  # back to pending for a retry
+    assert store.release_queued_send(queue_id, "c1", {}, 2) is True  # pending again, for a retry
     assert store.get_queued_send(queue_id)["resolved_ts"] is None
-    assert store.release_queued_send(queue_id) is False
+    assert store.release_queued_send(queue_id, "c1", {}, 2) is False
     assert store.claim_queued_send(queue_id) is True
-    assert store.resolve_queued_send(
-        queue_id, "approved", approved_by="h", sent_message_id="m1", from_status="sending"
-    )
+    store.finish_released_send(queue_id, "c1", {"message_id": "m1"}, "h", 2)
+    assert store.get_queued_send(queue_id)["status"] == "approved"
     assert store.claim_queued_send(queue_id) is False
     assert store.claim_queued_send(9999) is False
+    # what did not happen left no audit row
+    assert [r["action"] for r in store.list_audit()] == ["send", "send_failed", "send_queued"]
 
 
 def test_list_messages_pages_through_messages_sharing_a_second_claims_vs_code(store: Store) -> None:
