@@ -37,6 +37,7 @@ Drafts:
 - `--reprocess` replaced a good transcript or caption with the failure text when the new attempt failed. The earlier text is now kept.
 - Reprocessing kept the old `ocr` or `language` in `media_meta` when the new result had none.
 - `WHISPER_MODEL=` left empty was used as a model name, so every voice note failed. An empty `STORE_DB_PATH`, `MEDIA_DIR` or `INGEST_INTERVAL` now means the default too.
+- One caption request that got no answer could hold up ingestion for about 30 minutes. It is now limited to 120 seconds and one retry.
 - One media file that could never be downloaded (over the size cap, deleted, empty) stopped ingestion for every chat.
 - A message arriving during a poll could be skipped, and a long run of service or unsupported messages could hold the cursor back.
 - A store first used with the fake bridge ingested nothing after switching to Telegram.

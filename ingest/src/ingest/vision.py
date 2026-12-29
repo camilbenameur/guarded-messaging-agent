@@ -54,6 +54,12 @@ _MAX_TOKENS = 400
 #: Second and last attempt when a caption is cut (a screenshot full of text).
 _RETRY_MAX_TOKENS = 1500
 
+#: The ingest loop has one thread, so a caption that hangs holds up every chat.
+#: The SDK's defaults (600 s per attempt, 2 retries) allow half an hour. A row
+#: that failed is tried again on a later pass anyway.
+_REQUEST_TIMEOUT_S = 120.0
+_MAX_RETRIES = 1
+
 #: Models that always think: `thinking: disabled` and a forced `tool_choice`
 #: are both a 400 on them. Thinking counts against `max_tokens`, hence the
 #: larger budget.
@@ -214,7 +220,9 @@ class ClaudeVision:
         if self._client is None:
             import anthropic
 
-            self._client = anthropic.Anthropic()
+            self._client = anthropic.Anthropic(
+                timeout=_REQUEST_TIMEOUT_S, max_retries=_MAX_RETRIES
+            )
         return self._client
 
     def caption(self, image: bytes, context: str) -> Caption:
