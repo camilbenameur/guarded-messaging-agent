@@ -78,8 +78,12 @@ def scenario_chats() -> list[FakeChat]:
             FakeMessage(6, T0 + 200),  # empty / unsupported: skipped
         ],
     )
-    group = FakeChat(
-        -1001, [FakeMessage(1, T0 + 30, "hello group", sender_id=7)], is_user=False, is_group=True
+    group = FakeChat(  # a supergroup: Telethon sets both flags
+        -1001,
+        [FakeMessage(1, T0 + 30, "hello group", sender_id=7)],
+        is_user=False,
+        is_group=True,
+        is_channel=True,
     )
     channel = FakeChat(-1002, [FakeMessage(1, T0 + 40, "news")], is_user=False, is_channel=True)
     return [alice, group, channel]
@@ -256,6 +260,17 @@ def test_a_full_page_of_skipped_messages_does_not_freeze_polling():
     first = bridge.poll(None)
     assert [e.text for e in first] == ["first", "after the run", "later"]
     assert bridge.poll(first[0].id) == first[1:]
+
+
+def test_the_last_seconds_before_a_poll_wait_for_the_next_one():
+    now = [NOW]
+    chat = FakeChat(1, [FakeMessage(1, NOW - 60, "settled"), FakeMessage(2, NOW - 2, "fresh")])
+    client = FakeTelegramClient([chat])
+    bridge = TelethonBridge(1, "h", "x", client_factory=lambda: client, clock=lambda: now[0])
+    first = bridge.poll(None)
+    assert [e.text for e in first] == ["settled"]
+    now[0] += 30
+    assert [e.text for e in bridge.poll(first[-1].id)] == ["fresh"]
 
 
 def test_a_message_arriving_in_a_chat_already_read_is_not_lost():
