@@ -22,8 +22,9 @@ Outcomes of `SendGate.request_send`:
 Durability: a send is written to `send_queue` as ``sending`` before the bridge
 is called, and closed with its audit row in one transaction. If that fails, or
 the process dies, the row stays ``sending``: never sent again, and an auto send
-still counts against the rate limit. For an hour, a new request with the same
-text for the same chat is queued for a human instead of going out on its own.
+still counts against the rate limit. For an hour after such a send, automatic or
+released by a human, a new request with the same text for the same chat is queued
+instead of going out on its own, and its reason warns the approver.
 
 Concurrency: `approve` claims a queue row with a compare-and-set
 (`pending` -> `sending`) before calling the bridge, so two approvers can never
@@ -71,6 +72,9 @@ KILL_SWITCH_ENV = "SEND_KILL_SWITCH"
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 
 QUEUE_STATUS_REJECTED = "rejected"
+
+#: How long an unclosed send keeps the same text from leaving on its own.
+UNCLOSED_WINDOW_S = 3600
 
 
 def kill_switch_on() -> bool:
@@ -185,17 +189,10 @@ class SendGate:
                 decision.reason + " — but no bridge configured; queued for manual release",
                 now,
             )
-        # Held under `send_lock`, so an unclosed row is not one of ours in flight:
-        # it may have been delivered, and a caller told so may just ask again.
-        unclosed = self._store.find_unclosed_auto_send(chat_id, text, now - 3600)
-        if unclosed is not None:
-            return self._enqueue(
-                chat_id,
-                text,
-                f"{decision.reason} — but queued send {unclosed} has the same text and may "
-                "already have been delivered; check the chat before releasing",
-                now,
-            )
+        # Held under `send_lock`, so an unclosed row is not an auto send of ours in
+        # flight: it may have been delivered, and a caller told so may just ask again.
+        if self._find_unclosed(chat_id, text, now) is not None:
+            return self._enqueue(chat_id, text, decision.reason, now)
         # Recorded before the call: a send that leaves is never unaccounted for.
         queue_id = self._store.begin_auto_send(chat_id, text, decision.reason, now)
         try:
@@ -278,7 +275,7 @@ class SendGate:
 
         # Compare-and-set claim: only one approver can move the row out of
         # `pending`, so only one of them ever reaches the bridge.
-        if not self._store.claim_queued_send(queue_id):
+        if not self._store.claim_queued_send(queue_id, now):
             return self._refuse(
                 "approve_denied",
                 queue_id,
@@ -395,7 +392,17 @@ class SendGate:
             auto_sends_last_hour=auto_sends_last_hour,
         )
 
+    def _find_unclosed(self, chat_id: str, text: str, now: int) -> int | None:
+        return self._store.find_unclosed_send(chat_id, text, now - UNCLOSED_WINDOW_S)
+
     def _enqueue(self, chat_id: str, text: str, reason: str, now: int) -> GateResult:
+        # Whatever rule queues it, the approver must know that it may be a repeat.
+        unclosed = self._find_unclosed(chat_id, text, now)
+        if unclosed is not None:
+            reason += (
+                f" — but queued send {unclosed} has the same text and may already have been "
+                "delivered; check the chat before releasing"
+            )
         queue_id = self._store.enqueue_send(chat_id, text, reason=reason, ts=now)
         self._store.append_audit(
             "send_queued",

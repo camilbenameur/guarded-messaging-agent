@@ -668,16 +668,19 @@ class Store:
             ).fetchone()
         return row[0]
 
-    def claim_queued_send(self, queue_id: int) -> bool:
+    def claim_queued_send(self, queue_id: int, ts: int | None = None) -> bool:
         """Atomically move one row `pending` -> `sending`. Exactly one caller
         can win the claim, even across processes (it is a single conditional
         UPDATE); only the winner may call the bridge. Returns False if the
-        row is unknown or no longer pending.
+        row is unknown or no longer pending. `resolved_ts` holds the time of the
+        claim until the row is closed: `created_ts` may be days older.
         """
+        row_ts = int(time.time()) if ts is None else ts
         with self._cursor() as cur:
             cur.execute(
-                "UPDATE send_queue SET status = 'sending' WHERE id = ? AND status = 'pending'",
-                (queue_id,),
+                "UPDATE send_queue SET status = 'sending', resolved_ts = ? "
+                "WHERE id = ? AND status = 'pending'",
+                (row_ts, queue_id),
             )
             return cur.rowcount > 0
 
@@ -688,7 +691,8 @@ class Store:
         """
         with self._cursor() as cur:
             cur.execute(
-                "UPDATE send_queue SET status = 'pending' WHERE id = ? AND status = 'sending'",
+                "UPDATE send_queue SET status = 'pending', resolved_ts = NULL "
+                "WHERE id = ? AND status = 'sending'",
                 (queue_id,),
             )
             return cur.rowcount > 0
@@ -751,12 +755,14 @@ class Store:
                 ).fetchone()[0]
             )
 
-    def find_unclosed_auto_send(self, chat_id: str, text: str, since_ts: int) -> int | None:
-        """Id of an auto send of this text to this chat that was never closed."""
+    def find_unclosed_send(self, chat_id: str, text: str, since_ts: int) -> int | None:
+        """Id of a send of this text to this chat, automatic or released by a human,
+        that started at `since_ts` or later and was never closed.
+        """
         with self._cursor() as cur:
             row = cur.execute(
                 "SELECT id FROM send_queue WHERE status = 'sending' "
-                "AND approved_by = 'auto-policy' AND chat_id = ? AND text = ? AND created_ts >= ? "
+                "AND chat_id = ? AND text = ? AND COALESCE(resolved_ts, created_ts) >= ? "
                 "ORDER BY id DESC LIMIT 1",
                 (chat_id, text, since_ts),
             ).fetchone()

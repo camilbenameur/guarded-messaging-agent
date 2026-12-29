@@ -327,6 +327,7 @@ def test_claim_queued_send_is_a_single_winner_compare_and_set(tmp_path) -> None:
     assert store.list_queued_sends() == []
 
     assert store.release_queued_send(queue_id) is True  # back to pending for a retry
+    assert store.get_queued_send(queue_id)["resolved_ts"] is None
     assert store.release_queued_send(queue_id) is False
     assert store.claim_queued_send(queue_id) is True
     assert store.resolve_queued_send(

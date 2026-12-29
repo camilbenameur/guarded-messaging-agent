@@ -9,7 +9,7 @@ Sending and policies:
 - A stored auto policy with an unknown key, a wrongly typed value, or a `null` block or `true`/`false` switch is now denied: every send to that chat is refused, not queued. Check your stored policies. A `null` list or number (`sender_in`, `intent_in`, `confidence_min`, `max_auto_per_hour`) still turns that rule off.
 - The money and credentials rule queues more messages. It still does not catch every amount (see Limits in the README).
 - A send that fails without proof that nothing left is reported as `denied` ("may have been delivered") and stays `sending`. It is not offered again. Neither the console nor the MCP tools list or close such a row.
-- For an hour after an auto send that was never closed, the same text to the same chat is queued for a human.
+- For an hour after a send that was never closed, automatic or released from the console, the same text to the same chat is queued for a human, and the reason shown to the approver says that it may already have been delivered.
 - A send waits at most 30 seconds for the Telegram session or for a flood wait. Past that, an auto send is queued and an approved one stays pending.
 - For a custom `Bridge`: `send_text` must raise `SendNotDelivered` when nothing can have left, and `download_media` raises `MediaUnavailable` for media that can never be fetched.
 - `send_message` refuses, and audits, an empty text, a text over 4096 characters and an unknown non-numeric chat id.
