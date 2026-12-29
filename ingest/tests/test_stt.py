@@ -164,6 +164,11 @@ def test_transcribes_english_meeting_clip_with_duration_and_confidence(
 # -- robustness: empty/corrupt audio never poisons the loop --------------------
 
 
+def test_an_empty_whisper_model_means_the_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("WHISPER_MODEL", "")  # `WHISPER_MODEL=` in .env
+    assert WhisperSTT().model_name == stt_module.DEFAULT_MODEL
+
+
 def test_empty_audio_returns_failure_sentinel(stt_instance: WhisperSTT) -> None:
     result = stt_instance.transcribe(b"", {})
     assert result.text == FAILURE_TEXT

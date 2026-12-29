@@ -284,7 +284,7 @@ def build_asgi_app(
     side effect of merely importing this module (e.g. during test collection).
     """
     if store is None:
-        store = Store(os.environ.get("STORE_DB_PATH", DEFAULT_DB_PATH))
+        store = Store(os.environ.get("STORE_DB_PATH") or DEFAULT_DB_PATH)
         if bridge is None:  # real entrypoint only: tests inject their own store/bridge
             bridge = build_bridge()
 

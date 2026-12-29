@@ -24,7 +24,7 @@ from collections.abc import Mapping
 from shared.bridge_factory import BridgeConfigError, bridge_kind, build_bridge
 from shared.store import DEFAULT_DB_PATH, Store
 
-from ingest.worker import DEFAULT_CURSOR_KEY, ConfigError, Worker
+from ingest.worker import DEFAULT_CURSOR_KEY, DEFAULT_MEDIA_DIR, ConfigError, Worker
 
 logger = logging.getLogger("ingest")
 
@@ -76,7 +76,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     if args.reprocess:
-        store = Store(os.environ.get("STORE_DB_PATH", DEFAULT_DB_PATH))
+        store = Store(os.environ.get("STORE_DB_PATH") or DEFAULT_DB_PATH)
         count = store.reset_processed(args.reprocess)
         print(
             f"{count} {args.reprocess} message(s) marked pending; "
@@ -100,20 +100,20 @@ def main(argv: list[str] | None = None) -> int:
     from ingest.vision import ClaudeVision, MockVision
 
     vision = ClaudeVision() if os.environ.get("ANTHROPIC_API_KEY") else MockVision()
-    store = Store(os.environ.get("STORE_DB_PATH", DEFAULT_DB_PATH))
+    store = Store(os.environ.get("STORE_DB_PATH") or DEFAULT_DB_PATH)
     try:
         worker = Worker(
             bridge,
             store,
             stt=WhisperSTT(),
             vision=vision,
-            media_dir=os.environ.get("MEDIA_DIR", "/media"),
+            media_dir=os.environ.get("MEDIA_DIR") or DEFAULT_MEDIA_DIR,
             cursor_key=cursor_key_for(os.environ, store),
         )
     except ConfigError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    run(worker, float(os.environ.get("INGEST_INTERVAL", "30")))
+    run(worker, float(os.environ.get("INGEST_INTERVAL") or 30))
     return 0
 
 

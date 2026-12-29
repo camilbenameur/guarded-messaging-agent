@@ -165,7 +165,7 @@ class WhisperSTT:
     """
 
     def __init__(self, model_name: str | None = None) -> None:
-        self.model_name = model_name or os.environ.get(_ENV_MODEL, DEFAULT_MODEL)
+        self.model_name = model_name or os.environ.get(_ENV_MODEL) or DEFAULT_MODEL
         self._model: WhisperModel | None = None
 
     def _load_model(self) -> WhisperModel:
