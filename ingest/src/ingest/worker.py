@@ -65,7 +65,8 @@ _PLACEHOLDER_TEXT: dict[str, str] = {
     "audio": "[voice note]",
     "image": "[image]",
 }
-# Stored when a row can never be derived (see `_is_permanent`).
+# Stored when a row can never be derived (see `_is_permanent`). The hooks return
+# the same texts when they fail without raising.
 _FAILED_TEXT: dict[str, str] = {
     "audio": "[voice note: transcription failed]",
     "image": "[image: captioning failed]",
@@ -384,6 +385,21 @@ class Worker:
         else:
             self.store.mark_processed(row["id"])
 
+    def _keep_earlier_text(self, row: dict[str, Any], derived: str) -> bool:
+        """Whether `derived` is only the hook's failure text while the row holds
+        text from an earlier pass (before a `reprocess`): that text is then kept.
+        """
+        modality, meta = row["modality"], row.get("media_meta")
+        failed = _FAILED_TEXT[modality]
+        nothing = (_PLACEHOLDER_TEXT[modality], failed, f"[image] {failed}")
+        if not derived.startswith(failed) or row["content_text"] in [
+            _content_text(text, meta) for text in nothing
+        ]:
+            return False
+        logger.warning("worker.rederive_failed id=%s: earlier text kept", row["id"])
+        self.store.mark_processed(row["id"])
+        return True
+
     def reprocess(self, modality: Modality) -> int:
         """Reset every row of `modality` back to `processed = 0` so the next
         `process_pending()` call recomputes its derived text (e.g. after a
@@ -396,6 +412,8 @@ class Worker:
         audio_bytes = self._read_media(row)
         original_meta = row.get("media_meta") or {}
         result = self.stt.transcribe(audio_bytes, original_meta)
+        if self._keep_earlier_text(row, result.text):
+            return True
         # `kind: "audio"` is always stamped (the media_meta shape),
         # which also guarantees this dict is never empty, so the derived
         # fields below always get persisted via `finish_processing`.
@@ -422,6 +440,9 @@ class Worker:
         image_bytes = self._read_media(row)
         original_meta = row.get("media_meta") or {}
         result = self.vision.caption(image_bytes, context="")
+        self._captioned_count += 1  # the call was paid for, whatever it gave
+        if self._keep_earlier_text(row, result.text):
+            return True
         # `kind: "image"` is always stamped (mirrors the audio media_meta
         # shape), which also guarantees this dict is never empty, so the
         # derived fields below always get persisted via `finish_processing`.
@@ -435,7 +456,6 @@ class Worker:
             media_meta["confidence"] = result.confidence
         content_text = _content_text(f"[image] {result.text}", original_meta, result.ocr)
         self.store.finish_processing(row["id"], content_text, media_meta or None)
-        self._captioned_count += 1
         return True
 
     @staticmethod

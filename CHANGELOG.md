@@ -32,6 +32,7 @@ Drafts:
 ### Fixed
 
 - A voice note whose bytes are a streaming manifest made ffmpeg request the URLs written in it: the sender could learn the owner's IP address and aim requests at the local network. ffmpeg now accepts audio containers only.
+- `--reprocess` replaced a good transcript or caption with the failure text when the new attempt failed. The earlier text is now kept.
 - One media file that could never be downloaded (over the size cap, deleted, empty) stopped ingestion for every chat.
 - A message arriving during a poll could be skipped, and a long run of service or unsupported messages could hold the cursor back.
 - A store first used with the fake bridge ingested nothing after switching to Telegram.
