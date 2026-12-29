@@ -64,8 +64,9 @@ def _pick_device() -> tuple[str, str]:
 #: Bounds on decoding an untrusted voice note. Anyone can send one, and a tiny
 #: Opus file can decode to hours of audio (about 115 MB of PCM per hour at
 #: 16 kHz), so the decoded length and the ffmpeg run time are both capped.
-#: A note longer than the cap is transcribed up to the cap only.
+#: A note longer than the cap is transcribed up to the cap only, and says so.
 MAX_AUDIO_SECONDS = 900
+_SAMPLE_RATE = 16000
 FFMPEG_TIMEOUT_S = 120
 
 #: The only containers ffmpeg may recognise in those bytes. Left to guess, it
@@ -101,7 +102,7 @@ def _ffmpeg_to_pcm16k_mono(
             "-i",
             "pipe:0",
             "-ar",
-            "16000",
+            str(_SAMPLE_RATE),
             "-ac",
             "1",
             "-t",
@@ -224,6 +225,10 @@ class WhisperSTT:
             return Transcript(
                 text=FAILURE_TEXT, language=language, confidence=0.0, duration=duration
             )
+
+        if audio.size >= MAX_AUDIO_SECONDS * _SAMPLE_RATE:
+            logger.warning("stt.audio_truncated max_seconds=%s", MAX_AUDIO_SECONDS)
+            text += " (truncated)"
 
         return Transcript(
             text=text,

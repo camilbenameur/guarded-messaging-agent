@@ -30,6 +30,7 @@ import threading
 import unicodedata
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from shared.fake_bridge import FakeBridge
@@ -235,6 +236,34 @@ def test_decoded_audio_is_capped_at_max_seconds() -> None:
 
     assert full.size > 2.5 * 16000
     assert 0.9 * 16000 <= capped.size <= 1.1 * 16000
+
+
+class _FixedModel:
+    def transcribe(self, audio: object, vad_filter: bool) -> tuple[list, SimpleNamespace]:
+        segment = SimpleNamespace(text=" the first part ", avg_logprob=-0.1)
+        return [segment], SimpleNamespace(duration=1.0, language="en")
+
+
+@pytest.mark.parametrize(
+    ("cap", "text"), [(1, "the first part (truncated)"), (60, "the first part")]
+)
+def test_a_transcript_cut_at_the_cap_says_so(
+    stt_instance: WhisperSTT,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    cap: int,
+    text: str,
+) -> None:
+    def decode(data: bytes) -> bytes:
+        return _ffmpeg_to_pcm16k_mono(data, max_seconds=cap)
+
+    monkeypatch.setattr(stt_module, "MAX_AUDIO_SECONDS", cap)
+    monkeypatch.setattr(stt_module, "_ffmpeg_to_pcm16k_mono", decode)
+    monkeypatch.setattr(stt_instance, "_load_model", _FixedModel)
+    clip = (AUDIO_DIR / "en_meeting.ogg").read_bytes()  # about 2.8 s of speech
+
+    assert stt_instance.transcribe(clip, {}).text == text
+    assert ("audio_truncated" in caplog.text) is (cap == 1)
 
 
 def test_ffmpeg_that_runs_too_long_is_killed_and_transcribe_degrades(
