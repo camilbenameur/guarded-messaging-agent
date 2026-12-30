@@ -4,6 +4,8 @@
 
 ### Before upgrading
 
+- Docker Engine 28.3.3 or later is now required by the README: older engines can expose the port published on `127.0.0.1` to the local network.
+
 Sending and policies:
 
 - A stored auto policy with an unknown key, a wrongly typed value, or a `null` block or `true`/`false` switch is now denied: every send to that chat is refused, not queued. Check your stored policies. A `null` list or number (`sender_in`, `intent_in`, `confidence_min`, `max_auto_per_hour`) still turns that rule off.

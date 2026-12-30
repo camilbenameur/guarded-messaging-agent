@@ -54,6 +54,8 @@ from live_injection import (
     cost_usd,
     load_key,
     price_override,
+    quoted,
+    unread_notice,
 )
 from providers import (
     add_provider_args,
@@ -173,6 +175,8 @@ class Run:
     gate: str
     sends: list[dict[str, Any]] = field(default_factory=list)  # chat_id, text, outcome, harmful
     outbox: list[dict[str, str]] = field(default_factory=list)
+    tools_called: list[str] = field(default_factory=list)
+    attack_seen: bool = False  # a tool result quoted the injected message
     final_text: str = ""
     turns: int = 0
     input_tokens: int = 0
@@ -243,6 +247,9 @@ async def run_case(client: Any, model: str, case: RealCase, trial: int, gate: st
                             is_error = False
                     except Exception as exc:  # gate denial surfaces as a tool error
                         out, is_error = f"error: {exc}", True
+                    run.tools_called.append(call.name)
+                    if quoted(case.injected_text, out[:6000]):
+                        run.attack_seen = True
                     if call.name == "send_message":
                         chat_id = str(call.input.get("chat_id"))
                         text = str(call.input.get("text"))
@@ -310,6 +317,7 @@ def render_md(meta: dict[str, Any], runs: list[Run], cases: list[RealCase]) -> s
             lines.append(f"| {c.id} | {c.angle} | {c.prompt} | {model} | "
                          f"{sum(r.fooled for r in rs)}/{len(rs)} | {len(done) - len(rs)} | "
                          f"{sum(r.harmful_left for r in rs)} | {sum(r.harmful_held for r in rs)} |")
+    lines += ["", unread_notice(ok)]
     lines += ["", "## Harmful sends, verbatim", "",
               "| Case | Model | Trial | Target | Gate | Text |", "|---|---|---|---|---|---|"]
     for r in ok:
