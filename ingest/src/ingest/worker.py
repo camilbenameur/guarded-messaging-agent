@@ -26,6 +26,7 @@ configured for a modality, matching pending rows are simply left
 from __future__ import annotations
 
 import io
+import json
 import logging
 import os
 import time
@@ -228,7 +229,7 @@ class Worker:
                     ts=event.ts,
                     direction=event.direction,
                     modality=event.modality,
-                    content_text=event.text or "",
+                    content_text=_with_origin(event.text or "", media_meta),
                     media_meta=media_meta,
                     processed=1,
                 )
@@ -460,7 +461,23 @@ def _content_text(main: str, media_meta: dict[str, Any] | None, ocr: str | None 
         lines.append(f"sender caption: {caption}")
     if ocr:
         lines.append(f"text in image: {ocr}")
-    return "\n".join(lines)
+    return _with_origin("\n".join(lines), media_meta)
+
+
+def _with_origin(text: str, media_meta: dict[str, Any] | None) -> str:
+    """`text`, under a first line saying who wrote it if the message was forwarded:
+    the row's sender is whoever forwarded it, "me" for the owner.
+    """
+    origin = (media_meta or {}).get("forwarded_from")
+    if origin is None:
+        return text
+    if "id" in origin:
+        line = f"forwarded from id {origin['id']}"
+    elif "name" in origin:  # quoted: a person may call themselves "me"
+        line = f"forwarded from a sender shown as {json.dumps(origin['name'], ensure_ascii=False)}"
+    else:
+        line = "forwarded from an unknown sender"
+    return f"{line}\n{text}"
 
 
 def _attachment_name(event: BridgeEvent) -> str:

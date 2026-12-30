@@ -36,6 +36,7 @@ class FakeMessage:
     document: Any = None
     file: Any = None
     web_preview: Any = None
+    fwd_from: Any = None
     payload: bytes = b""
 
     @property
