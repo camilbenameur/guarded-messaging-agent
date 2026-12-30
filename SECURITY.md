@@ -19,6 +19,7 @@
 ## Gate assumptions
 
 - The approval console prints queued text, chat and reason escaped (control characters, escape sequences, newlines and characters that display as nothing are shown as `\x1b`, `\n` or `\U000e0100`), shows the full text before a release and asks for confirmation (`--yes` for scripts), because that text is written by a model or by other people.
+- With Telegram the store holds no chat title. The console shows the chat id, how many stored messages of the chat are yours, and what others wrote there, which is theirs to choose: it does not say who they are or whether they are a saved contact.
 - `SEND_KILL_SWITCH` is read from each process's environment; to trip it on a running stack, set it in `.env` and run `docker compose up -d --force-recreate mcp` (see the README).
 - The message store and media files are created readable by their owner only (0600, directories 0700); they hold plaintext chat history, so keep `./data/` private.
 - The agent has only this server's tools: no shell, no host file access, no other outbound channel. Reads are not partitioned per chat.

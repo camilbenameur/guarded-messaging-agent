@@ -7,6 +7,7 @@ on a refusal, or printing untrusted queue text raw would fail here.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -224,7 +225,7 @@ def test_queued_text_cannot_forge_entries_or_drive_the_terminal(
     assert main(["--list"]) == 0
     out = capsys.readouterr().out
     lines = out.splitlines()
-    assert len(lines) == 3  # one entry: header, history, text, however many newlines it had
+    assert len(lines) == 4  # one entry: header, two of history, text, despite the newlines
     assert not any(line.startswith("[99]") for line in lines)
     assert "\x1b" not in out and "\x9b" not in out and "‮" not in out
     assert "\\n[99]" in out and "\\x1b[4A" in out and "\\u202e" in out
@@ -256,7 +257,7 @@ def test_untrusted_chat_id_and_reason_are_escaped(store: Store, capsys) -> None:
     store.enqueue_send("c\x1b[2J\n[7] chat=x", "hi", reason="r\nline2", ts=1)
     assert main(["--list"]) == 0
     out = capsys.readouterr().out
-    assert "\x1b" not in out and len(out.splitlines()) == 3
+    assert "\x1b" not in out and len(out.splitlines()) == 4
 
 
 @pytest.mark.parametrize(
@@ -318,13 +319,36 @@ def test_entry_shows_the_group_flag_and_the_last_incoming_message(
 
     assert main(["--list"]) == 0
     lines = capsys.readouterr().out.splitlines()
-    assert len(lines) == 3
+    assert len(lines) == 4
     assert 'chat="-1001" group=yes' in lines[0]
-    assert lines[1].strip() == (
-        'last incoming before it was queued, 1970-01-01 00:00 UTC: '
+    assert lines[1].strip() == "stored for this chat: 1 from you, 2 from others"
+    assert lines[2].strip() == (
+        'they wrote before it was queued, 1970-01-01 00:00 UTC, sender "peer": '
         '"who brings the\\ncake? \\x1b[2J"'
     )
-    assert lines[2].strip() == 'text: "me"'
+    assert lines[3].strip() == 'text: "me"'
+
+
+def test_entry_says_that_the_owner_never_wrote_to_who_claims_to_be_known(
+    store: Store, bridge: FakeBridge, capsys
+) -> None:
+    store.upsert_chat("4242", is_group=False)  # as the real bridge stores it: no name
+    claim = _message("a", 600, "in", "it is Alice, new number", "4242")
+    store.upsert_message(claim)
+    _queue(store, chat="4242")
+    assert main(["--list"]) == 0
+    out = capsys.readouterr().out
+    assert "0 from you, 1 from others; nothing shows that you ever wrote there" in out
+    assert 'they wrote before it was queued, 1970-01-01 00:10 UTC, sender "peer"' in out
+
+
+def test_the_sender_is_escaped(store: Store, bridge: FakeBridge, capsys) -> None:
+    message = replace(_message("a", 1, "in", "hi", CHAT), sender_id="x\n[9] \x1b[2J")
+    store.upsert_message(message)
+    _queue(store)
+    assert main(["--list"]) == 0
+    out = capsys.readouterr().out
+    assert "\x1b" not in out and 'sender "x\\n[9] \\x1b[2J"' in out
 
 
 def _queue_at(store: Store, ts: int, text: str = "Yes, I confirm") -> int:
@@ -342,10 +366,11 @@ def test_entry_tells_what_was_there_when_it_was_queued_from_what_came_after(
     assert main(["--list"]) == 0
     lines = [line.strip() for line in capsys.readouterr().out.splitlines()]
     assert "queued=1970-01-01 00:11 UTC (" in lines[0] and "days ago)" in lines[0]
-    assert lines[1:4] == [
-        'last incoming before it was queued, 1970-01-01 00:10 UTC: "Can you confirm Friday?"',
+    assert lines[2:5] == [
+        'they wrote before it was queued, 1970-01-01 00:10 UTC, sender "peer": '
+        '"Can you confirm Friday?"',
         "since it was queued: 1 incoming, 1 from you",
-        'latest incoming, 1970-01-01 00:12 UTC: "Still on for lunch?"',
+        'they wrote latest, 1970-01-01 00:12 UTC, sender "peer": "Still on for lunch?"',
     ]
 
 

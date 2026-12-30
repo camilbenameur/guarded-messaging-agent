@@ -51,6 +51,7 @@ Drafts:
 - The live evals said nothing about runs skipped by `--max-usd`; they now report them and exit non-zero.
 - The approval console printed some characters that display as nothing (variation selectors, blank Braille, filler letters) as they were, so a short text could carry hidden content. They are now escaped.
 - The approval console showed the latest incoming message with no date, so a queued reply could be approved as an answer to a message that arrived after it. It now dates what was there when the send was queued, shows apart what came since, gives the age of the send, and asks again if the chat changes while the question is open.
+- With Telegram, which gives no chat title, the only clue about who would receive a send was what they had written themselves. The console now says how many stored messages of the chat are yours and how many are from others, and who sent the ones it quotes.
 
 ### Added
 

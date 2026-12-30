@@ -126,8 +126,19 @@ def _age(ts: int) -> str:
 
 
 def _quoted(label: str, message: dict) -> str:
+    sender = sanitize(message["sender_id"], 80)
     text = sanitize(message["content_text"], 120)
-    return f'      {label}, {_date(message["ts"])}: "{text}"'
+    return f'      {label}, {_date(message["ts"])}, sender "{sender}": "{text}"'
+
+
+def _own_part(store: Store, chat_id: str) -> str:
+    """How much of the chat the owner wrote. Everything else there, a claim about
+    who they are included, was written by the other side.
+    """
+    mine = store.count_messages(chat_id, "out")
+    theirs = store.count_messages(chat_id, "in")
+    line = f"      stored for this chat: {mine} from you, {theirs} from others"
+    return line if mine else f"{line}; nothing shows that you ever wrote there"
 
 
 def _history(store: Store, chat_id: str, queued_ts: int) -> list[str]:
@@ -138,7 +149,7 @@ def _history(store: Store, chat_id: str, queued_ts: int) -> list[str]:
     if before is None:
         lines = ["      no incoming message stored from before it was queued"]
     else:
-        lines = [_quoted("last incoming before it was queued", before)]
+        lines = [_quoted("they wrote before it was queued", before)]
     incoming = store.count_messages(chat_id, "in", after_ts=queued_ts)
     outgoing = store.count_messages(chat_id, "out", after_ts=queued_ts)
     if incoming or outgoing:
@@ -146,7 +157,7 @@ def _history(store: Store, chat_id: str, queued_ts: int) -> list[str]:
     if incoming:
         latest = store.last_message(chat_id, "in")
         assert latest is not None  # counted just above, and nothing deletes messages
-        lines.append(_quoted("latest incoming", latest))
+        lines.append(_quoted("they wrote latest", latest))
     return lines
 
 
@@ -157,8 +168,9 @@ def _describe(store: Store, row: dict, text_limit: int | None) -> list[str]:
         f'[{int(row["id"])}] chat="{sanitize(row["chat_id"], 80)}"{recipient} '
         f'queued={_date(queued_ts)} ({_age(queued_ts)}) reason="{sanitize(row["reason"], 300)}"'
     ]
-    # The real transport gives an id and no title: what was received there
-    # is what tells the approver who this is.
+    # The real transport gives an id and no title: whether the owner ever wrote
+    # there, and who sent what, is what tells the approver who this is.
+    lines.append(_own_part(store, row["chat_id"]))
     lines += _history(store, row["chat_id"], queued_ts)
     lines.append(f'      text: "{sanitize(row["text"], text_limit)}"')
     return lines
