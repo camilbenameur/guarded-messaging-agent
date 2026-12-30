@@ -54,6 +54,7 @@ Drafts:
 - A store first used with the fake bridge ingested nothing after switching to Telegram.
 - Text sent with a link preview or as a media caption was missing from the message text, so from search and drafts; so was text read in images.
 - One failing transcription or caption blocked the rows behind it.
+- A backlog of voice notes or images kept new messages from being read until up to 50 of each were processed. A pass now starts no new one of a kind after 60 seconds.
 - Messages sharing a second could be skipped when paging.
 - Telegram requests had no time limit.
 - An auto send left before anything was written: if the store failed, there was no audit row and no rate-limit count.

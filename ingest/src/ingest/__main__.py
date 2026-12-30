@@ -10,8 +10,8 @@ directory is read, without overriding the environment (in Docker, Compose passes
 it); outside Docker, set `STORE_DB_PATH` and `MEDIA_DIR` to paths you can write.
 
 `python -m ingest --reprocess audio` (or `image`) marks every stored row of
-that modality pending again and exits; the worker derives its text again on its
-next poll.
+that modality pending again and exits; the worker derives its text again over its
+next polls.
 """
 
 from __future__ import annotations
@@ -118,7 +118,7 @@ def _main(argv: list[str] | None) -> int:
         count = store.reset_processed(args.reprocess)
         print(
             f"{count} {args.reprocess} message(s) marked pending; "
-            "the ingest worker processes them on its next poll."
+            "the ingest worker processes them over its next polls."
         )
         return 0
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")

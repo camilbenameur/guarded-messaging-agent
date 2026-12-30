@@ -894,6 +894,52 @@ def test_one_pass_is_bounded(bridge: FakeBridge, store: Store, media_dir: Path) 
     assert worker.process_pending() == 10
 
 
+def test_a_pass_stops_starting_rows_once_its_time_is_spent(
+    bridge: FakeBridge, store: Store, media_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = [1000.0]
+    monkeypatch.setattr("ingest.worker.time.monotonic", lambda: clock[0])
+
+    class SlowStt(_FakeStt):
+        def transcribe(self, audio_bytes: bytes, media_meta: dict) -> Transcript:
+            clock[0] += 40  # seconds of work
+            return super().transcribe(audio_bytes, media_meta)
+
+    class SlowVision(_FakeVision):
+        def caption(self, image_bytes: bytes, context: str) -> Caption:
+            clock[0] += 40
+            return super().caption(image_bytes, context)
+
+    for i in range(3):
+        _pending_row(store, media_dir, f"note-{i}", "audio", i)
+        _pending_row(store, media_dir, f"img-{i}", "image", i)
+    worker = _worker(bridge, store, media_dir, stt=SlowStt(), vision=SlowVision())
+
+    # Each kind has its own budget: the voice notes do not use up that of the images.
+    assert worker.process_pending() == 4
+    assert [row["id"] for row in store.list_pending()] == ["note-2", "img-2"]
+    assert worker.process_pending() == 2
+    assert store.list_pending() == []
+
+
+def test_a_pass_takes_one_row_even_when_that_row_outlasts_its_time(
+    bridge: FakeBridge, store: Store, media_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = [1000.0]
+    monkeypatch.setattr("ingest.worker.time.monotonic", lambda: clock[0])
+
+    class VerySlowStt(_FakeStt):
+        def transcribe(self, audio_bytes: bytes, media_meta: dict) -> Transcript:
+            clock[0] += 500
+            return super().transcribe(audio_bytes, media_meta)
+
+    for i in range(3):
+        _pending_row(store, media_dir, f"note-{i}", "audio", i)
+    worker = _worker(bridge, store, media_dir, stt=VerySlowStt())
+
+    assert [worker.process_pending() for _ in range(4)] == [1, 1, 1, 0]
+
+
 def _telegram_bridge(client, **kwargs):
     from shared.telethon_bridge import TelethonBridge
 

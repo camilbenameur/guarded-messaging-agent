@@ -86,8 +86,12 @@ _DERIVED_META: dict[str, frozenset[str]] = {
 _DERIVED_MODALITIES = frozenset(_PLACEHOLDER_TEXT)  # {"audio", "image"}
 _ATTACHMENT_MODALITIES = frozenset({"doc", "video"})
 
-#: Bounds on one `process_pending()` pass, so that it never keeps the poll loop away.
-MAX_ROWS_PER_PASS = 50  # per modality
+#: Bounds on one `process_pending()` pass, so that a backlog does not keep the poll
+#: loop away. Both apply to each modality on its own.
+MAX_ROWS_PER_PASS = 50
+#: No row is started once a modality's pass has lasted this long, except its first:
+#: a row already started is never cut short.
+MAX_SECONDS_PER_PASS = 60.0
 MAX_FAILURES_IN_A_ROW = 3  # the hook itself is down (refused key, no credit)
 #: A row that failed this many times is set aside, then tried again much later.
 MAX_ROW_ATTEMPTS = 3
@@ -328,7 +332,9 @@ class Worker:
         processed with a failure text; any other leaves it pending.
 
         Each modality is read on its own and takes at most `MAX_ROWS_PER_PASS`
-        rows, so neither can hide the other. An error is logged and costs only
+        rows, so neither can hide the other. It starts no new row after
+        `MAX_SECONDS_PER_PASS` seconds, but always at least one: what is left
+        waits for the next call. An error is logged and costs only
         its row: after `MAX_ROW_ATTEMPTS` the row is set aside for
         `RETRY_SET_ASIDE_AFTER` seconds, and `MAX_FAILURES_IN_A_ROW` end the
         modality's pass.
@@ -361,8 +367,12 @@ class Worker:
         # fail cannot keep the others from their turn. Stable: then oldest.
         rows.sort(key=lambda row: self._failures.get(row["id"], (0, 0.0)))
         updated = failures_in_a_row = 0
-        for row in [r for r in rows if r["id"] not in aside][:MAX_ROWS_PER_PASS]:
+        due = [r for r in rows if r["id"] not in aside][:MAX_ROWS_PER_PASS]
+        for index, row in enumerate(due):
             if modality == "image" and self._caption_cap_reached():
+                break
+            if index and time.monotonic() - now >= MAX_SECONDS_PER_PASS:
+                logger.info("worker.pass_time_spent modality=%s", modality)
                 break
             try:
                 updated += process(row)
