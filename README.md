@@ -296,7 +296,11 @@ Outside Docker, use `Store` with whatever `STORE_DB_PATH` points to. The compose
 
 ### Stop all sends
 
-`SEND_KILL_SWITCH=1` refuses every send, auto and human-approved alike. It is read from the environment of each process, so setting it in `.env` has no effect on a running container: put it in `.env`, then `docker compose up -d --force-recreate mcp`; `docker compose exec mcp python -m mcp_server.approve ...` then runs with it too (without Docker, set it on the console: `SEND_KILL_SWITCH=1 python -m mcp_server.approve ...`). Queued sends stay pending and can be released after you clear it.
+`SEND_KILL_SWITCH=1` refuses every send, auto and human-approved alike. It is read from the environment of each process, so setting it in `.env` has no effect on a running container: put it in `.env`, then `docker compose up -d --force-recreate mcp`; `docker compose exec mcp python -m mcp_server.approve ...` then runs with it too.
+
+Without Docker, the MCP server and the approval console are two processes, and the server does not read `.env`: stop the server, which ends its automatic sends, then start it again with `SEND_KILL_SWITCH=1` in its own environment (it logs at startup whether the switch is on). Set it for the console too (`SEND_KILL_SWITCH=1 python -m mcp_server.approve ...`). On the console alone it only blocks releases: a server still running keeps sending from chats in auto mode.
+
+Queued sends stay pending and can be released after you clear it.
 
 ## Repo layout
 
