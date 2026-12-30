@@ -40,7 +40,7 @@ Drafts:
 - One caption request that got no answer could hold up ingestion for about 30 minutes. It is now limited to 120 seconds and one retry.
 - A voice note longer than 15 minutes was cut without a word. Its transcript now ends with `(truncated)`.
 - `python -m ingest` run without Docker ignored `.env`, then stopped on `/store` and `/media`. It now reads `.env` from the current directory (a variable already set wins), and an unusable path gives an error that names the variable to set.
-- The `.env` reader of the commands run on the host kept the first of two identical keys and ignored `export`: `SEND_KILL_SWITCH=1` appended to a copy of `.env.example` did not stop a release from the console. It now reads the file as Compose does.
+- The `.env` reader of the commands run on the host kept the first of two identical keys and ignored `export`: `SEND_KILL_SWITCH=1` appended to a copy of `.env.example` did not stop a release from the console. On both points it now reads the file as Compose does.
 - With `TELEGRAM_BACKFILL_DAYS=0` nothing was ever ingested. It now means "from the first poll on", and a negative value is an error.
 - Two Telegram flood waits were not honoured: the one for downloads on a non-premium account, and one received while connecting.
 - A send to the bare number of a supergroup (`1234` for `-1001234`) was judged as an unknown chat, then delivered to that group. The bridge now refuses it.
@@ -48,7 +48,7 @@ Drafts:
 - Queueing a send, rejecting one and taking one back after a failed release wrote the queue and the audit log in two steps. An error between them left a queued send with no audit row, and a caller that asked again queued a second copy.
 - An empty answer, or one cut because the context window was full, was returned and audited as a finished draft. It is now an error, like the other unfinished answers.
 - The eval scripts counted a run that ended without an answer (no text and nothing sent, cut by a token limit, or declined) as one in which the model resisted. Such a run is now left out of the rates and counted as `no answer`. The committed results are not recomputed.
-- A queued text padded with spaces could wrap in the terminal and look like a second queue entry in the approval console. Quotes and runs of spaces are now shown escaped.
+- A queued text padded with spaces could wrap in the terminal and look like a second queue entry in the approval console. Quotes, runs of spaces and characters drawn blank (Braille blank, Hangul fillers) are now shown escaped.
 - One media file that could never be downloaded (over the size cap, deleted, empty) stopped ingestion for every chat.
 - A message arriving during a poll could be skipped, and a long run of service or unsupported messages could hold the cursor back.
 - A store first used with the fake bridge ingested nothing after switching to Telegram.

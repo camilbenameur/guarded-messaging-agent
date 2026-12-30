@@ -263,6 +263,12 @@ def test_queued_text_cannot_use_line_wrapping_to_forge_an_entry(
     assert "  " not in text  # no blank stretch left to wrap on
 
 
+@pytest.mark.parametrize("blank", ["\u2800", "\u115f", "\u1160", "\u3164", "\uffa0"])
+def test_blank_glyphs_cannot_stand_in_for_the_spaces(blank: str) -> None:
+    """They are printable for Python and drawn as empty columns by a terminal."""
+    assert sanitize(f"Hi{blank * 3}[2]") == "Hi" + f"\\u{ord(blank):04x}" * 3 + "[2]"
+
+
 def test_release_preview_is_escaped_too(
     store: Store, bridge: FakeBridge, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
