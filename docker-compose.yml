@@ -33,6 +33,8 @@ services:
       - path: .env
         required: false
     ports:
+      # No authentication: loopback only. Older Docker Engines can expose it anyway,
+      # use 28.3.3 or later (README, Limits).
       - "127.0.0.1:8808:8808"
     volumes:
       - ./data/store:/store

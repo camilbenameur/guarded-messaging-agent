@@ -220,7 +220,7 @@ Counted by `pytest --collect-only`, parametrized cases counted one by one: 746 d
 
 ## Quickstart
 
-Requirements: Python 3.12 (`python3`, with `venv`), `ffmpeg`, and Docker with Compose 2.24+ (for the server). No API key needed (vision and drafts fall back to deterministic mocks).
+Requirements: Python 3.12 (`python3`, with `venv`), `ffmpeg`, and, for the server, Docker Engine 28.3.3 or later with Compose 2.24+ (older engines can expose the port to the local network, see [Limits](#limits)). No API key needed (vision and drafts fall back to deterministic mocks).
 
 ```bash
 git clone https://github.com/camilbenameur/guarded-messaging-agent && cd guarded-messaging-agent
@@ -323,7 +323,7 @@ docs/         demo GIF
 - **Retention.** Telegram's service chat (777000, where login codes arrive) is excluded by default (`GMA_INGEST_SERVICE_CHAT=1` includes it). The queue and the audit log keep full text, with no retention policy.
 - **Real Claude calls are not exercised in CI.** The one live vision smoke test is skipped unless `RUN_LIVE=1` and a key are both set; drafts are tested against a recording stub.
 - **No encryption at rest.** SQLite and media blobs are plain files under `./data/`. This code creates the database and the media files readable by their owner only (0600, new directories 0700) and leaves an existing file or directory at the mode its owner gave it; docker volumes created by the Docker daemon keep the daemon's modes, so on a shared host check `./data/`.
-- **No authentication on the MCP server.** `docker-compose.yml` publishes the port on `127.0.0.1` only, and the SDK's DNS-rebinding protection rejects non-local Host headers, but that is not authentication: anyone who can reach the port can read the store. Keep it bound to localhost.
+- **No authentication on the MCP server.** `docker-compose.yml` publishes the port on `127.0.0.1` only, and the SDK's DNS-rebinding protection rejects non-local Host headers, but that is not authentication: anyone who can reach the port can read the store and call every tool, `send_message` included (the gate still applies). Keep it bound to localhost. That binding is only as good as the Docker Engine: before 28.0.0, hosts on the same network segment can reach a port published to localhost ([Docker docs](https://docs.docker.com/engine/network/port-publishing/)), and 28.2.0 to 28.3.2 can expose it after a firewalld reload ([CVE-2025-54388](https://github.com/moby/moby/security/advisories/GHSA-x4rx-4gw3-53p4)). Use 28.3.3 or later (`docker version --format '{{.Server.Version}}'`).
 - **Approval is console-only.** There is no chat-based approval channel.
 - **Confidence values are rough.** The STT confidence is an averaged `exp(avg_logprob)`, not a calibrated probability; caption confidence is self-reported by the model; there is no intent classifier (`intent_in` conditions fail closed). Policy mode values accept French spellings (`manuel`, `assisté`, `auto_validé`) alongside the English ones (`manual`, `assisted`, `auto`); the credential detector also matches a few French keywords.
 - **Dependency pin.** `mcp` is pinned `>=2.3,<3`: this code targets the 2.x SDK (`MCPServer`, the renamed `FastMCP`). It does not run on 1.x.
