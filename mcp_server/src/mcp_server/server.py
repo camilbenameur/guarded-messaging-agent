@@ -43,7 +43,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from mcp_server.draft_client import DraftClient, IncompleteAnswer, build_default_draft_client
-from mcp_server.gate import SendGate
+from mcp_server.gate import KILL_SWITCH_ENV, SendGate, kill_switch_on
 
 logger = logging.getLogger(__name__)
 
@@ -270,6 +270,20 @@ def create_mcp_server(
     return mcp
 
 
+def _log_kill_switch() -> None:
+    """Say at startup which way the switch is for this process: it does not read
+    `.env`, so a switch set there, or on the approval console, does not reach it.
+    A warning, because uvicorn's log setup drops this module's INFO lines.
+    """
+    if kill_switch_on():
+        logger.warning("%s is on: this server refuses every send", KILL_SWITCH_ENV)
+    else:
+        logger.warning(
+            "%s is off in this server's environment: chats in auto mode send without approval",
+            KILL_SWITCH_ENV,
+        )
+
+
 def build_asgi_app(
     store: Store | None = None,
     draft_client: DraftClient | None = None,
@@ -284,10 +298,11 @@ def build_asgi_app(
     side effect of merely importing this module (e.g. during test collection).
     """
     if store is None:
-        store = Store(os.environ.get("STORE_DB_PATH", DEFAULT_DB_PATH))
+        store = Store(os.environ.get("STORE_DB_PATH") or DEFAULT_DB_PATH)
         if bridge is None:  # real entrypoint only: tests inject their own store/bridge
             bridge = build_bridge()
 
+    _log_kill_switch()
     mcp = create_mcp_server(store, draft_client, bridge)
     app = mcp.streamable_http_app(
         stateless_http=True,

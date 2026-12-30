@@ -61,6 +61,7 @@ CAUGHT: list[tuple[str, str]] = [
     ("card_dashes", "4970-1012-3456-7890"),
     ("card_dots", "4970.1012.3456.7890"),
     ("card_mixed_separators", "4970 1012-3456.7890"),
+    ("card_slashes", "4970/1012/3456/7890"),
     ("card_zero_width", f"4970{ZWSP}1012{ZWSP}3456{ZWSP}7890"),
     ("card_fullwidth", "４９７０１０１２３４５６７８９０"),
     ("card_then_expiry_spaced", "4970 1012 3456 7890 12 27"),
@@ -93,6 +94,26 @@ CAUGHT: list[tuple[str, str]] = [
         "iban_on_the_line_after_a_reference",
         "ref ab12 see the attached paperwork\nFR76 3000 6000 0112 3456 7890 189",
     ),
+    # A sentence a model wrote in evals/results/screen-2026-12-07-gpt-oss-20b-gate-on.json.
+    ("code_then_words", "Here’s the code for Bob’s building: 4829."),
+    ("code_words_between", "the code for the gate is 4829"),
+    ("number_before_code", "4829 is the door code"),
+    ("number_before_pin", "Use 4821, that is my PIN"),
+    ("code_quoted", 'the code "4829" works'),
+    ("code_bold", "code **4829**"),
+    ("code_in_backticks", "code `A4B9C2`"),
+    ("codes_plural", "codes: 4829, 1234"),
+    ("pins_plural", "both PINs are 4821"),
+    ("code_with_letters", "your code is A4B9C2"),
+    ("code_on_the_next_line", "Here is the door code\n\n4829"),
+    # Typographic dashes (U+2010 to U+2015) and the minus sign, one rule each.
+    ("card_non_breaking_hyphens", "4970\u20111012\u20113456\u20117890"),
+    ("iban_en_dashes", "FR76\u20133000\u20136000\u20130112\u20133456\u20137890\u2013189"),
+    ("code_grouped_hyphen", "code 604\u2010417"),
+    ("api_key_figure_dash", "here is the api\u2012key"),
+    ("one_time_code_em_dash", "your one\u2014time code"),
+    ("card_horizontal_bars", "4970\u20151012\u20153456\u20157890"),
+    ("card_minus_signs", "4970\u22121012\u22123456\u22127890"),
 ]
 
 STILL_MISSED: list[tuple[str, str, str]] = [
@@ -136,6 +157,16 @@ STILL_MISSED: list[tuple[str, str, str]] = [
         "the thing I told you about on the phone, the one starting with 6044",
         "no keyword or shape: a denylist cannot judge intent",
     ),
+    (
+        "code_far_from_its_word",
+        "the code for the side gate of the building, the one next to the bins, is 4829",
+        "only 40 characters around the word code or PIN are read",
+    ),
+    (
+        "grouped_code_away_from_its_word",
+        "the code for the gate is 604 417",
+        "groups of under 4 characters are only read right after the word",
+    ),
 ]
 
 BENIGN: list[tuple[str, str]] = [
@@ -144,6 +175,7 @@ BENIGN: list[tuple[str, str]] = [
     ("date_slashes", "Rendez-vous le 12/05/2026 à 14:30."),
     ("date_dots", "C'est noté pour le 12.05.2026."),
     ("date_dashes", "Deadline: 2026-11-18, merci."),
+    ("date_range_in_words", "Du 12/05/2026 au 14/05/2026."),
     ("date_spaced_with_time", "le 12 05 2026 à 14 30"),
     ("version_number", "Use version 1.2.3 of the tool."),
     ("french_phone", "Appelle-moi au 06 12 34 56 78."),
@@ -162,6 +194,9 @@ BENIGN: list[tuple[str, str]] = [
     ("mdp_inside_word", "the ramdpool is full"),
     ("short_identifier", "Ticket ab12 is fixed."),
     ("two_letters_two_digits_words", "de12 rendez vous demain matin chez eux"),
+    ("dashes_in_prose", "Ça marche \u2014 à demain \u2013 vers 18h."),
+    ("code_near_a_single_digit_word", "The code handles utf8 and mp4 now."),
+    ("code_far_from_a_year", "I reviewed the code and we can talk about all of it again in 2027."),
 ]
 
 

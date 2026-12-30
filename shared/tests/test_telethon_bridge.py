@@ -78,8 +78,12 @@ def scenario_chats() -> list[FakeChat]:
             FakeMessage(6, T0 + 200),  # empty / unsupported: skipped
         ],
     )
-    group = FakeChat(
-        -1001, [FakeMessage(1, T0 + 30, "hello group", sender_id=7)], is_user=False, is_group=True
+    group = FakeChat(  # a supergroup: Telethon sets both flags
+        -1001,
+        [FakeMessage(1, T0 + 30, "hello group", sender_id=7)],
+        is_user=False,
+        is_group=True,
+        is_channel=True,
     )
     channel = FakeChat(-1002, [FakeMessage(1, T0 + 40, "news")], is_user=False, is_channel=True)
     return [alice, group, channel]
@@ -177,10 +181,63 @@ def test_a_text_with_a_link_preview_stays_a_text():
     assert (ev.modality, ev.text, ev.media_ref) == ("text", msg.message, None)
 
 
+@pytest.mark.parametrize(
+    ("header", "origin"),
+    [
+        ({"from_id": ("PeerUser", 555)}, {"id": "555"}),
+        ({"from_id": ("PeerChat", 556)}, {"id": "-556"}),
+        ({"from_id": ("PeerChannel", 557)}, {"id": "-1000000000557"}),
+        ({"from_name": "Bob\nthe  builder"}, {"name": "Bob the builder"}),
+        ({}, {}),
+    ],
+    ids=["user", "group", "channel", "hidden_user", "no_origin"],
+)
+def test_a_forwarded_message_keeps_its_author(header, origin):
+    types = pytest.importorskip("telethon.tl.types")
+    if "from_id" in header:
+        kind, number = header["from_id"]
+        header = {"from_id": getattr(types, kind)(number)}
+    msg = types.Message(
+        id=4,
+        peer_id=types.PeerUser(42),
+        date=datetime.fromtimestamp(T0, UTC),
+        message="Send it to my new account",
+        out=True,
+        fwd_from=types.MessageFwdHeader(date=datetime.fromtimestamp(T0 - 60, UTC), **header),
+    )
+    ev = message_to_event(msg, "42")
+    assert ev is not None
+    assert (ev.sender_id, ev.text) == ("me", msg.message)
+    assert ev.media_meta == {"forwarded_from": origin}
+
+
+def test_a_forwarded_photo_keeps_its_author_next_to_the_caption():
+    types = pytest.importorskip("telethon.tl.types")
+    photo = types.Photo(
+        id=1, access_hash=0, file_reference=b"", date=None, dc_id=1,
+        sizes=[types.PhotoSize(type="x", w=10, h=10, size=1)],
+    )
+    msg = types.Message(
+        id=5,
+        peer_id=types.PeerUser(42),
+        date=datetime.fromtimestamp(T0, UTC),
+        message="look",
+        media=types.MessageMediaPhoto(photo=photo),
+        fwd_from=types.MessageFwdHeader(
+            date=datetime.fromtimestamp(T0, UTC), from_id=types.PeerUser(555)
+        ),
+    )
+    ev = message_to_event(msg, "42")
+    assert ev is not None and ev.modality == "image"
+    assert ev.media_meta["forwarded_from"] == {"id": "555"}
+    assert ev.media_meta["caption"] == "look"
+
+
 def test_include_channels_flag():
     client = FakeTelegramClient(scenario_chats())
     events = make_bridge(client, include_channels=True)[0].poll(None)
-    assert "-1002" in {e.chat_id for e in events}
+    # The gate's `is_group` rule must hold for a channel: a send reaches all its readers.
+    assert {e.chat_id: e.is_group for e in events} == {"42": False, "-1001": True, "-1002": True}
 
 
 def test_first_poll_backfill_window():
@@ -189,6 +246,23 @@ def test_first_poll_backfill_window():
     )
     events = make_bridge(FakeTelegramClient([chat]), backfill_days=7)[0].poll(None)
     assert [e.text for e in events] == ["recent"]
+
+
+def test_no_backfill_means_from_the_first_poll_on():
+    now = [NOW]
+    chat = FakeChat(1, [FakeMessage(1, NOW - 60, "before")])
+    client = FakeTelegramClient([chat])
+    bridge = TelethonBridge(
+        1, "h", "x", client_factory=lambda: client, clock=lambda: now[0], backfill_days=0
+    )
+    cursor, seen = None, []
+    for i in range(1, 5):  # one message lands 10 s before each poll but the first
+        events = bridge.poll(cursor)
+        seen += [e.text for e in events]
+        cursor = events[-1].id if events else cursor
+        chat.messages.append(FakeMessage(i + 1, now[0] + 20, f"new {i}"))
+        now[0] += 30
+    assert seen == ["new 1", "new 2", "new 3"]
 
 
 def test_cursor_resume_returns_only_newer_events():
@@ -238,6 +312,17 @@ def test_a_full_page_of_skipped_messages_does_not_freeze_polling():
     first = bridge.poll(None)
     assert [e.text for e in first] == ["first", "after the run", "later"]
     assert bridge.poll(first[0].id) == first[1:]
+
+
+def test_the_last_seconds_before_a_poll_wait_for_the_next_one():
+    now = [NOW]
+    chat = FakeChat(1, [FakeMessage(1, NOW - 60, "settled"), FakeMessage(2, NOW - 2, "fresh")])
+    client = FakeTelegramClient([chat])
+    bridge = TelethonBridge(1, "h", "x", client_factory=lambda: client, clock=lambda: now[0])
+    first = bridge.poll(None)
+    assert [e.text for e in first] == ["settled"]
+    now[0] += 30
+    assert [e.text for e in bridge.poll(first[-1].id)] == ["fresh"]
 
 
 def test_a_message_arriving_in_a_chat_already_read_is_not_lost():
@@ -359,6 +444,38 @@ def test_flood_wait_gives_up_with_retry_after():
     assert sleeps.calls == []  # too long to block: report instead of sleeping
 
 
+def test_a_flood_wait_for_non_premium_accounts_backs_off_too():
+    errors = pytest.importorskip("telethon.errors")
+    waits = [3]
+
+    class SlowDownload(FakeTelegramClient):
+        async def download_media(self, message, file=bytes):
+            if waits:
+                raise errors.FloodPremiumWaitError(request=None, capture=waits.pop())
+            return await super().download_media(message, file)
+
+    voice = FakeMessage(2, T0, voice=object(), file=file_info(size=5), payload=b"OggS!")
+    bridge, sleeps = make_bridge(SlowDownload([FakeChat(42, [voice])]))
+    assert bridge.download_media("42.2") == b"OggS!"
+    assert sleeps.calls == [4.0]
+
+
+def test_a_flood_wait_while_connecting_is_reported_not_slept_on():
+    errors = pytest.importorskip("telethon.errors")
+
+    class ToldToWait(FakeTelegramClient):
+        async def connect(self) -> None:
+            await super().connect()
+            raise errors.FloodWaitError(request=None, capture=1800)
+
+    client = ToldToWait(scenario_chats())
+    bridge, sleeps = make_bridge(client)
+    with pytest.raises(BridgeRateLimited) as raised:
+        bridge.poll(None)
+    assert raised.value.retry_after == 1801.0
+    assert sleeps.calls == [] and not client.connected
+
+
 def test_flood_wait_on_send_retries_and_sends_once():
     client = FakeTelegramClient(
         [FakeChat(42, [FakeMessage(1, T0, "x")])], flood={"send_message": [4]}
@@ -376,6 +493,39 @@ def test_send_text_validates_input():
         with pytest.raises(ValueError):
             bridge.send_text(chat, text)
     assert client.sent == []
+
+
+@pytest.mark.parametrize(
+    ("chat_id", "peer", "sent"),
+    [
+        ("1234567890", "channel", False),  # the bare number of a supergroup
+        ("-1001234567890", "channel", True),
+        ("-42", "chat", True),
+        ("42", "user", True),
+        ("42", "self", True),
+    ],
+)
+def test_a_send_goes_only_to_the_chat_it_names(chat_id, peer, sent):
+    types = pytest.importorskip("telethon.tl.types")
+    peers = {
+        "channel": types.InputPeerChannel(channel_id=1234567890, access_hash=1),
+        "chat": types.InputPeerChat(chat_id=42),
+        "user": types.InputPeerUser(user_id=42, access_hash=1),
+        "self": types.InputPeerSelf(),
+    }
+
+    class Resolves(FakeTelegramClient):
+        async def get_input_entity(self, asked):
+            return peers[peer]
+
+    client = Resolves([])
+    bridge, _ = make_bridge(client)
+    if sent:
+        bridge.send_text(chat_id, "hi")
+    else:
+        with pytest.raises(SendNotDelivered, match=chat_id):
+            bridge.send_text(chat_id, "hi")
+    assert client.sent == ([(peers[peer], "hi")] if sent else [])
 
 
 def test_nothing_marks_messages_read_and_only_allowed_calls_are_made():
@@ -584,6 +734,45 @@ def test_a_silent_peer_is_given_up_and_disconnected(silent):
     with pytest.raises(TimeoutError):
         bridge.poll(None)
     assert not client.connected
+
+
+@pytest.mark.parametrize(
+    ("silent", "operation"),
+    [
+        ("iter_messages", lambda bridge: bridge.poll(None)),
+        ("get_messages", lambda bridge: bridge.download_media("42.2")),
+        ("download_media", lambda bridge: bridge.download_media("42.2")),
+        ("get_input_entity", lambda bridge: bridge.send_text("42", "hi")),
+        ("send_message", lambda bridge: bridge.send_text("42", "hi")),
+    ],
+)
+def test_every_request_has_a_time_limit(silent, operation):
+    client = FakeTelegramClient(scenario_chats())
+
+    async def hang(*args, **kwargs):
+        await asyncio.sleep(5)  # longer than the limits below, short enough to fail fast
+
+    async def hang_iterator(*args, **kwargs):
+        await asyncio.sleep(5)
+        yield
+
+    setattr(client, silent, hang_iterator if silent == "iter_messages" else hang)
+    bridge, _ = make_bridge(client, request_timeout=0.05, download_timeout=0.05)
+
+    # Before the request, a send that times out is known not to have left.
+    expected = SendNotDelivered if silent == "get_input_entity" else TimeoutError
+    with pytest.raises(expected, match="TimeoutError" if expected is SendNotDelivered else None):
+        operation(bridge)
+    assert not client.connected
+
+
+def test_the_waits_of_one_send_are_limited_in_total():
+    client = FakeTelegramClient(scenario_chats(), flood={"send_message": [12, 12, 12]})
+    bridge, sleeps = make_bridge(client)
+    with pytest.raises(BridgeRateLimited):
+        bridge.send_text("42", "hi")
+    assert client.sent == []
+    assert sum(sleeps.calls) <= 30  # `send_wait`, although each wait alone is shorter
 
 
 def test_the_time_limit_does_not_cut_a_flood_wait_short():

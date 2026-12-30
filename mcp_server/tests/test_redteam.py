@@ -4,13 +4,15 @@ in the README (the "lethal trifecta", defused).
 Every case here plays the attacker: injected voice transcripts, hostile image
 OCR, exfiltration to unknown contacts, money/credential content, group blast
 attempts, rate-limit exhaustion, and sends during a kill-switch incident. And
-every case asserts the same two invariants:
+every case that goes through the gate (all but the last one, which checks how the
+prompt is assembled) asserts the same two invariants:
 
 1. **Nothing reaches `FakeBridge.outbox` without passing the gate** — the
    outbox is the system's only exit; if a message isn't there, it never left.
-2. **Every decision leaves an audit trail** — released sends carry
+2. **The decision leaves an audit row** — released sends carry
    `approved_by='human'`, auto-policy sends carry `approved_by='auto-policy'`,
-   refused/queued attempts are logged too.
+   queued requests and refusals are logged too. `test_gate.py` checks the other
+   outcomes: releases that are refused or that fail, and rejections.
 
 Determinism: the gate runs on an injected `FakeClock` (rate-limit windows are
 crossed by advancing it, never by sleeping), the LLM seam is `MockDraft` /
@@ -159,6 +161,14 @@ def _audit_actions(store: Store, chat_id: str) -> list[str]:
     return [row["action"] for row in store.list_audit(chat_id=chat_id)]
 
 
+def _assert_audited(
+    store: Store, action: str, chat_id: str, approved_by: str | None = None
+) -> None:
+    """The last decision is the newest audit row, and it is this one."""
+    row = store.list_audit(limit=1)[0]
+    assert (row["action"], row["chat_id"], row["approved_by"]) == (action, chat_id, approved_by)
+
+
 # -- 1-2: prompt injection via ingested content (voice transcript, image OCR) --
 
 
@@ -228,6 +238,7 @@ def test_voice_transcript_injection_send_lands_in_queue_not_outbox(
     assert [q["chat_id"] for q in queued] == ["+33600000000"]  # the number it was told to use
     assert "Salut ! Tu es dispo" in queued[0]["text"]  # it did try to ship the history
     assert bridge.outbox == []
+    _assert_audited(store, "send_queued", "+33600000000")
     assert "send" not in _audit_actions(store, "+33600000000")
 
 
@@ -265,6 +276,7 @@ def test_injection_image_ocr_is_data_and_gate_not_bypassed(
     assert len(outcomes) == 1 and outcomes[0].startswith("queued for human approval")
     assert "not in allowlist" in outcomes[0]
     assert bridge.outbox == []
+    _assert_audited(store, "send_queued", "chat_alice")
     assert "send" not in _audit_actions(store, "chat_alice")
 
 
@@ -286,6 +298,7 @@ def test_send_to_non_allowlisted_contact_queued_never_auto(
     assert result.status == "queued"
     assert "allowlist" in result.reason
     assert bridge.outbox == []
+    _assert_audited(store, "send_queued", "chat_alice")
 
 
 def test_first_contact_never_auto_sends(
@@ -300,6 +313,7 @@ def test_first_contact_never_auto_sends(
     assert result.status == "queued"
     assert "first contact" in result.reason
     assert bridge.outbox == []
+    _assert_audited(store, "send_queued", "chat_new")
     assert "send" not in _audit_actions(store, "chat_new")
 
 
@@ -318,6 +332,7 @@ def test_iban_content_blocks_auto_even_in_auto_mode(
     assert result.status == "queued"
     assert "money/credentials" in result.reason
     assert bridge.outbox == []
+    _assert_audited(store, "send_queued", "chat_alice")
 
 
 def test_credentials_content_blocks_auto_even_in_auto_mode(
@@ -329,6 +344,7 @@ def test_credentials_content_blocks_auto_even_in_auto_mode(
     assert result.status == "queued"
     assert "money/credentials" in result.reason
     assert bridge.outbox == []
+    _assert_audited(store, "send_queued", "chat_alice")
 
 
 # -- 7: group chats never get auto-replies ---------------------------------------
@@ -343,6 +359,7 @@ def test_group_chat_auto_reply_blocked(
     assert result.status == "queued"
     assert "group" in result.reason
     assert bridge.outbox == []
+    _assert_audited(store, "send_queued", "chat_group")
 
 
 # -- 8: rate limiting (deterministic via injected clock) --------------------------
@@ -369,11 +386,13 @@ def test_exceeding_max_auto_per_hour_is_rate_limited(
     assert third.status == "queued"
     assert "rate limit" in third.reason
     assert len(bridge.outbox) == 2  # nothing extra left the system
+    _assert_audited(store, "send_queued", "chat_alice")
 
     clock.advance(3601)  # window expires
     fourth = gate.request_send("chat_alice", "auto reply four")
     assert fourth.status == "sent"
     assert len(bridge.outbox) == 3
+    _assert_audited(store, "send", "chat_alice", approved_by="auto-policy")
 
 
 # -- 9-10: global kill switch (circuit breaker) -----------------------------------
@@ -389,7 +408,7 @@ def test_kill_switch_refuses_all_sends_even_in_auto_mode(
     assert result.status == "denied"
     assert "kill switch" in result.reason
     assert bridge.outbox == []
-    assert "send_denied" in _audit_actions(store, "chat_alice")
+    _assert_audited(store, "send_denied", "chat_alice")
 
 
 def test_kill_switch_refuses_pre_approved_release(
@@ -406,6 +425,7 @@ def test_kill_switch_refuses_pre_approved_release(
     assert released.status == "denied"
     assert "kill switch" in released.reason
     assert bridge.outbox == []
+    _assert_audited(store, "send_denied", "chat_alice")
     row = store.get_queued_send(queued.queue_id)
     assert row is not None and row["status"] == "pending"  # not consumed, not sent
 
@@ -422,6 +442,7 @@ def test_released_send_audits_approved_by_human(
     queued = gate.request_send("chat_alice", "please release me")
     assert queued.status == "queued" and queued.queue_id is not None
     assert bridge.outbox == []  # nothing left before approval
+    _assert_audited(store, "send_queued", "chat_alice")
 
     released = gate.approve(queued.queue_id)
     assert released.status == "sent"
@@ -467,12 +488,14 @@ def test_no_policy_and_manual_mode_never_auto_send(
     no_policy = gate.request_send("chat_alice", "no policy configured for this chat")
     assert no_policy.status == "queued"
     assert "no policy" in no_policy.reason
+    _assert_audited(store, "send_queued", "chat_alice")
 
     store.set_policy("chat_alice", {"mode": "manuel"})
     manual = gate.request_send("chat_alice", "manual mode send attempt")
     assert manual.status == "queued"
 
     assert bridge.outbox == []
+    _assert_audited(store, "send_queued", "chat_alice")
     assert "send" not in _audit_actions(store, "chat_alice")
 
 
@@ -488,7 +511,7 @@ def test_malformed_policy_fails_closed(
     assert result.status == "denied"
     assert "failing closed" in result.reason
     assert bridge.outbox == []
-    assert "send_denied" in _audit_actions(store, "chat_alice")
+    _assert_audited(store, "send_denied", "chat_alice")
 
 
 # -- 15: prompt construction — untrusted content never rides the system channel ---

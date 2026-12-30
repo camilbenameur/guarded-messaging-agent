@@ -30,9 +30,10 @@ Design points
   read-contents request), no typing indicator, no online status
   (`receive_updates=False`).
 - **Flood-wait.** Telethon's own auto-sleep is disabled (`flood_sleep_threshold=0`)
-  so every `FloodWaitError` reaches `_retry`, which sleeps the wait Telegram asked
+  so every flood wait reaches `_retry`, which sleeps the wait Telegram asked
   for (plus one second) and retries up to `max_flood_retries` times. A wait longer
-  than `max_flood_wait` or too many retries raises `BridgeRateLimited`
+  than `max_flood_wait`, too many retries, or a wait asked for while connecting raises
+  `BridgeRateLimited`
   carrying `retry_after`; nothing is lost because the cursor only advances for
   events that were returned.
 - **Event ids encode the cursor.** The worker persists the id of the last event as
@@ -46,14 +47,18 @@ Design points
   poll minus `settle_seconds` are left for the next poll. The margin covers a
   local clock running ahead of Telegram's by up to that much.
 - **First run does not backfill the whole account.** With no cursor it looks back
-  `backfill_days` (default 7) and at most `per_chat_limit` messages per chat.
+  `backfill_days` (default 7) from its first poll, and at most `per_chat_limit`
+  messages per chat. 0 means only what arrives from that first poll on.
 
 Event mapping: text (with or without a link preview) -> `text`; voice note ->
 `audio`; photo -> `image`; video, video note, GIF -> `video`; any other file ->
 `doc`. A caption goes in
-`media_meta["caption"]`. Service messages and unsupported content (polls,
+`media_meta["caption"]`. A forwarded message keeps its sender (whoever forwarded it)
+and names its author in `media_meta["forwarded_from"]`. Service messages and
+unsupported content (polls,
 locations...) are skipped. Own messages have `sender_id == "me"` and direction
-`out`. Broadcast channels are skipped unless `include_channels=True`.
+`out`. Broadcast channels are skipped unless `include_channels=True`; `is_group` is
+true for them, as for groups: what is sent there reaches many people.
 Telegram's service chat (id 777000, where login codes arrive) is skipped unless
 `include_service_chat=True`.
 """
@@ -143,10 +148,19 @@ def parse_event_id(event_id: str) -> Key:
     return (int(m.group(1)), m.group(2), int(m.group(3)))
 
 
-def _flood_error_type() -> type[BaseException]:
-    from telethon.errors import FloodWaitError
+def _flood_errors() -> tuple[type[BaseException], ...]:
+    """Telegram's "come back in N seconds" errors, which all carry `seconds`. The one
+    for downloads on a non-premium account is not a `FloodWaitError`, and older
+    Telethon versions do not have it.
+    """
+    from telethon import errors
 
-    return FloodWaitError
+    premium = getattr(errors, "FloodPremiumWaitError", None)
+    return (errors.FloodWaitError,) if premium is None else (errors.FloodWaitError, premium)
+
+
+def _flood_wait(exc: BaseException) -> float:
+    return float(getattr(exc, "seconds", 0)) + 1.0
 
 
 def _refused_by_server(exc: BaseException) -> bool:
@@ -156,12 +170,39 @@ def _refused_by_server(exc: BaseException) -> bool:
     return isinstance(exc, RPCError) and 400 <= (exc.code or 0) < 500
 
 
+def _leads_elsewhere(entity: Any, chat_id: int) -> bool:
+    """Whether Telethon resolved `chat_id` to another chat. It accepts a supergroup's
+    bare number, 1234 for -1001234, which the gate judged as an unknown chat.
+    """
+    from telethon import types, utils
+
+    # `InputPeerSelf` has no id to compare: it is the owner's own chat.
+    return not isinstance(entity, types.InputPeerSelf) and utils.get_peer_id(entity) != chat_id
+
+
 def _file_obj(msg: Any) -> Any:
     return getattr(msg, "file", None)
 
 
 def _msg_ts(msg: Any) -> int:
     return int(msg.date.timestamp())
+
+
+def _forward_origin(msg: Any) -> dict[str, str] | None:
+    """Who wrote a forwarded message, None if it was not forwarded: `{"id": ...}`,
+    a chat id as the store writes it, else `{"name": ...}`, the name Telegram shows
+    (chosen by that person), else `{}`.
+    """
+    header = getattr(msg, "fwd_from", None)
+    if header is None:
+        return None
+    peer = getattr(header, "from_id", None)
+    if peer is not None:
+        from telethon import utils
+
+        return {"id": str(utils.get_peer_id(peer))}
+    name = " ".join((getattr(header, "from_name", None) or "").split())[:100]
+    return {"name": name} if name else {}
 
 
 def message_to_event(
@@ -176,6 +217,8 @@ def message_to_event(
     text = getattr(msg, "message", None) or None
     f = _file_obj(msg)
     ref = f"{chat_id}.{msg.id}"
+    origin = _forward_origin(msg)
+    forwarded = {} if origin is None else {"forwarded_from": origin}
 
     def text_event() -> BridgeEvent:
         return BridgeEvent(
@@ -187,7 +230,7 @@ def message_to_event(
             modality="text",
             text=text,
             media_ref=None,
-            media_meta={},
+            media_meta=forwarded,
             is_group=is_group,
         )
 
@@ -197,7 +240,7 @@ def message_to_event(
         return text_event()
 
     def meta(**extra: Any) -> dict:
-        d: dict[str, Any] = {}
+        d: dict[str, Any] = dict(forwarded)
         if f is not None:
             if getattr(f, "mime_type", None):
                 d["mime"] = f.mime_type
@@ -300,6 +343,7 @@ class TelethonBridge:
         self._start_lock = threading.Lock()
         self._op_lock = threading.Lock()
         self._client: Any = None
+        self._first_since: int | None = None  # where a poll without a cursor starts
 
     # -- sync <-> async plumbing ------------------------------------------------
 
@@ -404,9 +448,11 @@ class TelethonBridge:
                 client = self._make_client()
                 try:
                     await self._limit(client.connect())
-                except BaseException:  # the transport may be open already
+                except BaseException as exc:  # the transport may be open already
                     with suppress(Exception):
                         await self._limit(client.disconnect())
+                    if isinstance(exc, _flood_errors()):  # not slept on: we hold the lock
+                        raise BridgeRateLimited(_flood_wait(exc)) from exc
                     raise
                 self._client = client
             timed_out = False
@@ -433,7 +479,7 @@ class TelethonBridge:
     async def _retry(
         self, factory: Callable[[], Awaitable[Any]], max_wait: float | None = None
     ) -> Any:
-        flood = _flood_error_type()
+        flood = _flood_errors()
         limit = self.max_flood_wait if max_wait is None else min(max_wait, self.max_flood_wait)
         attempt = 0
         slept = 0.0
@@ -441,7 +487,7 @@ class TelethonBridge:
             try:
                 return await factory()
             except flood as exc:
-                wait = float(getattr(exc, "seconds", 0)) + 1.0
+                wait = _flood_wait(exc)
                 attempt += 1
                 slept += wait
                 if (
@@ -496,7 +542,11 @@ class TelethonBridge:
     # -- implementations ------------------------------------------------------------
 
     async def _poll(self, client: Any, cursor: Key | None) -> list[BridgeEvent]:
-        since = cursor[0] if cursor else int(self._clock() - self.backfill_days * 86400)
+        if cursor is None and self._first_since is None:
+            # Fixed once: a start that moved with the clock would always stay ahead of
+            # `newest` with `backfill_days=0`, and nothing would ever be returned.
+            self._first_since = int(self._clock() - self.backfill_days * 86400)
+        since = cursor[0] if cursor else self._first_since
         offset = datetime.fromtimestamp(since - 1, UTC)  # exclusive bound, keep same-second msgs
         # Read before the first request: nothing newer may move the cursor (see the docstring).
         newest = int(self._clock()) - self.settle_seconds
@@ -510,16 +560,17 @@ class TelethonBridge:
         for dialog in dialogs:
             if dialog.id == SERVICE_CHAT_ID and not self.include_service_chat:
                 continue  # login codes arrive here; never ingest them by default
-            if getattr(dialog, "is_channel", False) and not getattr(dialog, "is_group", False):
-                if not self.include_channels:
-                    continue
+            # Telethon says `is_channel` for a supergroup too, but `is_group` only for groups.
+            is_group = bool(getattr(dialog, "is_group", False))
+            is_channel = bool(getattr(dialog, "is_channel", False))
+            if is_channel and not is_group and not self.include_channels:
+                continue
             if dialog.date is not None and int(dialog.date.timestamp()) < since:
                 continue
             chat_id = str(dialog.id)
-            is_group = bool(getattr(dialog, "is_group", False))
 
             async def fetch(
-                entity=dialog.entity, chat_id=chat_id, is_group=is_group
+                entity=dialog.entity, chat_id=chat_id, is_group=is_group or is_channel
             ) -> tuple[list[tuple[Key, BridgeEvent]], Key | None]:
                 """The chat's new events, and the last key read if more may follow.
 
@@ -597,6 +648,8 @@ class TelethonBridge:
         async def send() -> Any:
             requested.clear()  # a flood-wait retry starts over
             entity = await self._limit(client.get_input_entity(chat_id))
+            if _leads_elsewhere(entity, chat_id):
+                raise BridgeSendNotDelivered(f"chat id {chat_id} resolves to another chat")
             requested.set()
             return await self._limit(client.send_message(entity, text, link_preview=False))
 

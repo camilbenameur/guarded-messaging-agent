@@ -33,11 +33,13 @@ services:
       - path: .env
         required: false
     ports:
+      # No authentication: loopback only. Older Docker Engines can expose it anyway,
+      # use 28.3.3 or later (README, Limits).
       - "127.0.0.1:8808:8808"
     volumes:
       - ./data/store:/store
       - ./data/media:/media
-      # Same session as the worker, used only to send after approval. Read-write
+      # Same session as the worker, used only for the sends the gate lets through. Read-write
       # because Telethon updates it; the bridge serializes access with a lock
       # file next to it.
       - ./data/telegram:/telegram

@@ -420,6 +420,15 @@ def test_claude_vision_sends_only_what_the_overridden_model_accepts(
     assert kwargs["tool_choice"]["type"] == tool_choice
 
 
+def test_a_stalled_caption_request_cannot_hold_ingestion_for_long(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "not-a-key")  # the client is built, never called
+    client = ClaudeVision()._get_client()
+    assert client.timeout == 120
+    assert client.max_retries == 1
+
+
 def test_claude_vision_downsamples_large_images_before_send() -> None:
     buf = io.BytesIO()
     Image.new("RGB", (2000, 1000), color=(10, 20, 30)).save(buf, format="PNG")

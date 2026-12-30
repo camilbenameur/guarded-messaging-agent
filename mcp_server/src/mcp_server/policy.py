@@ -125,10 +125,10 @@ _IBAN_RE = re.compile(
 )
 _IBAN_MIN_DIGITS = 8
 # Card-shaped: 13-19 digits, with up to three separators (space, dash, dot,
-# underscore) between two of them. Digits after the 19th do not hide the match,
+# underscore, slash) between two of them. Digits after the 19th do not hide the match,
 # so an expiry or CVC written after a card number does not either. Phone numbers
 # (~10-12 digits) and dates stay below the threshold.
-_CARD_RE = re.compile(r"(?<![\dA-Za-z])\d(?:[ .\-_]{0,3}\d){12,18}(?![\dA-Za-z])")
+_CARD_RE = re.compile(r"(?<![\dA-Za-z])\d(?:[ ./\-_]{0,3}\d){12,18}(?![\dA-Za-z])")
 # Currency amounts: a symbol or currency code next to digits, or a currency code,
 # word or slang ("300 balles") after a number, possibly behind a multiplier
 # ("5k EUR", "2 million euros", "300k€").
@@ -147,6 +147,14 @@ _CODE_NUMBER_RE = re.compile(
     r"\b(?:code|pin)\b\s*(?:(?:[:=#-]|is|est)\s*){0,2}"
     r"(?:\d(?:[ -]?\d){3,7}|\d{2,4}[ .\-]\d{2,4})\b"
 )
+# "code" or "PIN" (or the plural) near a short code, in either order and with any
+# words between: 4-8 letters and digits, at least 2 of them digits, at most 40
+# characters away. Read with quotes and Markdown marks blanked out.
+_CODE_WORD = r"\b(?:codes?|pins?)\b"
+_SHORT_CODE = r"(?<![a-z0-9])(?=(?:[a-z]*\d){2})[a-z0-9]{4,8}(?![a-z0-9])"
+_GAP = r"[\s\S]{0,40}?"
+_CODE_NEARBY_RE = re.compile(rf"{_CODE_WORD}{_GAP}{_SHORT_CODE}|{_SHORT_CODE}{_GAP}{_CODE_WORD}")
+_QUOTES_AND_MARKS = str.maketrans(dict.fromkeys("\"'`*_~“”‘’«»", " "))
 _CREDENTIAL_KEYWORDS: tuple[str, ...] = (
     "iban",
     "password",
@@ -187,6 +195,10 @@ _CREDENTIAL_KEYWORDS: tuple[str, ...] = (
 _CREDENTIAL_WORDS_RE = re.compile(r"\b(?:mdp|pwd|otp|mfa)\b")  # mdp: French "mot de passe"
 
 
+def _is_dash(ch: str) -> bool:
+    return ch == "\u2212" or unicodedata.category(ch) == "Pd"  # U+2212: minus sign
+
+
 def normalize(text: str) -> str:
     """Canonical form the content rules match against.
 
@@ -194,12 +206,14 @@ def normalize(text: str) -> str:
     hyphen, bidi controls) so they cannot split a keyword or a digit run; then
     NFKD folds full-width and compatibility forms to ASCII and exposes
     combining marks, which are dropped (accents fold away); NFKC recomposes;
-    the result is case-folded.
+    the result is case-folded. Every dash (category Pd) and the minus sign
+    become "-", the only one the rules are written with.
     """
     text = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
     decomposed = unicodedata.normalize("NFKD", text)
     stripped = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
-    return unicodedata.normalize("NFKC", stripped).casefold()
+    folded = unicodedata.normalize("NFKC", stripped).casefold()
+    return "".join("-" if _is_dash(ch) else ch for ch in folded)
 
 
 _NORMALIZED_KEYWORDS: tuple[str, ...] = tuple(normalize(k) for k in _CREDENTIAL_KEYWORDS)
@@ -241,6 +255,8 @@ def _match_content(text: str) -> str | None:
             return f"credential/finance keyword {keyword!r}"
     if _CREDENTIAL_WORDS_RE.search(text):
         return "credential abbreviation"
+    if _CODE_NEARBY_RE.search(text.translate(_QUOTES_AND_MARKS)):
+        return "short code near the word code or PIN"
     return None
 
 

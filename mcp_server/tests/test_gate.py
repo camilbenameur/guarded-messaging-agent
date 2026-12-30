@@ -592,3 +592,103 @@ def test_a_failed_auto_send_leaves_one_queued_row_and_does_not_count(
         assert gate.request_send("chat-1", "hi").status == "queued"
     assert [(r["action"], r["approved_by"]) for r in store.list_audit()] == [("send_queued", None)]
     assert gate.request_send("chat-1", "hi").status == "sent"
+
+
+# -- a repeat of a send that was never confirmed --------------------------------------
+
+
+@pytest.fixture
+def moving_clock() -> list[float]:
+    return [float(BASE_TS + 1000)]
+
+
+def _unconfirmed(store: Store, clock: list[float]) -> tuple[SendGate, FakeBridge]:
+    bridge = _LosesTheAcknowledgement(SCENARIO_PATH)
+    return SendGate(store, bridge=bridge, clock=lambda: clock[0]), bridge
+
+
+def test_asking_again_after_an_unconfirmed_release_does_not_send_it_again(
+    store: Store, moving_clock: list[float]
+) -> None:
+    gate, bridge = _unconfirmed(store, moving_clock)
+    queued = gate.request_send("chat-1", "see you")  # no policy: a human releases it
+    assert queued.queue_id is not None
+    assert gate.approve(queued.queue_id).status == "denied"
+    store.set_policy("chat-1", auto_policy())
+
+    again = gate.request_send("chat-1", "see you")
+
+    assert again.status == "queued" and "may already have been delivered" in again.reason
+    assert len(bridge.outbox) == 1
+
+
+def test_a_repeat_queued_by_another_rule_warns_the_approver_too(
+    store: Store, moving_clock: list[float]
+) -> None:
+    store.set_policy("chat-1", _budget_of_one())
+    gate, _ = _unconfirmed(store, moving_clock)
+    gate.request_send("chat-1", "see you")
+
+    again = gate.request_send("chat-1", "see you")
+    other = gate.request_send("chat-1", "something else")
+
+    assert "rate limit" in again.reason and "may already have been delivered" in again.reason
+    assert "rate limit" in other.reason and "delivered" not in other.reason
+    assert again.queue_id is not None
+    row = store.get_queued_send(again.queue_id)
+    assert row is not None and row["reason"] == again.reason  # what the console prints
+
+
+@pytest.mark.parametrize("released", [False, True], ids=["auto", "released"])
+@pytest.mark.parametrize(("later", "held"), [(1800, True), (3601, False)])
+def test_a_repeat_is_held_for_an_hour_after_the_send_was_attempted(
+    store: Store, moving_clock: list[float], released: bool, later: int, held: bool
+) -> None:
+    gate, bridge = _unconfirmed(store, moving_clock)
+    if released:
+        queued = gate.request_send("chat-1", "see you")
+        assert queued.queue_id is not None
+        moving_clock[0] += 86_400  # it waited a day in the queue
+        gate.approve(queued.queue_id)
+        store.set_policy("chat-1", auto_policy())
+    else:
+        store.set_policy("chat-1", auto_policy())
+        gate.request_send("chat-1", "see you")
+    assert len(bridge.outbox) == 1
+
+    moving_clock[0] += later
+    gate.request_send("chat-1", "see you")
+
+    assert len(bridge.outbox) == (1 if held else 2)
+
+
+# -- a queue change and its audit row are one transaction ------------------------------
+
+
+def test_a_request_that_cannot_be_audited_leaves_nothing_to_release(
+    gate: SendGate, store: Store
+) -> None:
+    _break_inserts(store, "audit_log")
+    with pytest.raises(sqlite3.Error):  # the agent sees an error, and may ask again
+        gate.request_send("chat-1", "hello")
+    assert store.list_queued_sends(status=None) == []
+
+
+def test_a_rejection_that_cannot_be_audited_leaves_the_row_pending(
+    gate: SendGate, store: Store
+) -> None:
+    queue_id = _queued(gate)
+    _break_inserts(store, "audit_log")
+    with pytest.raises(sqlite3.Error):
+        gate.reject(queue_id)
+    row = store.get_queued_send(queue_id)
+    assert row is not None and (row["status"], row["resolved_ts"]) == ("pending", None)
+
+
+def test_a_failed_release_that_cannot_be_audited_is_not_offered_again(store: Store) -> None:
+    gate = SendGate(store, bridge=_FailingBridge(), clock=lambda: float(BASE_TS + 1000))
+    queue_id = _queued(gate)
+    _break_inserts(store, "audit_log")
+    with pytest.raises(sqlite3.Error):
+        gate.approve(queue_id)
+    assert gate.list_pending() == []

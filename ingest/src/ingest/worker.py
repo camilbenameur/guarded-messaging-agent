@@ -26,6 +26,7 @@ configured for a modality, matching pending rows are simply left
 from __future__ import annotations
 
 import io
+import json
 import logging
 import os
 import time
@@ -49,15 +50,21 @@ DEFAULT_CURSOR_KEY = "default"
 _ENV_MAX_CAPTION_IMAGES = "MAX_CAPTION_IMAGES"
 
 
+class ConfigError(ValueError):
+    """A setting the worker cannot run with."""
+
+
 def _default_max_caption_images() -> int | None:
     raw = os.environ.get(_ENV_MAX_CAPTION_IMAGES)
     if not raw:
         return None
     try:
         return int(raw)
-    except ValueError:
-        logger.warning("worker.invalid_max_caption_images_env", extra={"value": raw})
-        return None
+    except ValueError:  # reading it as "no cap" would lift the guard on paid calls
+        raise ConfigError(
+            f"{_ENV_MAX_CAPTION_IMAGES} must be a whole number, got {raw!r}."
+        ) from None
+
 
 # Placeholder `content_text` for modalities whose real text is derived later
 # by an STT/vision hook (see `Worker.process_pending`).
@@ -65,16 +72,26 @@ _PLACEHOLDER_TEXT: dict[str, str] = {
     "audio": "[voice note]",
     "image": "[image]",
 }
-# Stored when a row can never be derived (see `_is_permanent`).
+# Stored when a row can never be derived (see `_is_permanent`). The hooks return
+# the same texts when they fail without raising.
 _FAILED_TEXT: dict[str, str] = {
     "audio": "[voice note: transcription failed]",
     "image": "[image: captioning failed]",
 }
+# `media_meta` keys a derivation pass writes; every other key comes from the transport.
+_DERIVED_META: dict[str, frozenset[str]] = {
+    "audio": frozenset({"language", "confidence", "duration"}),
+    "image": frozenset({"ocr", "dims", "confidence"}),
+}
 _DERIVED_MODALITIES = frozenset(_PLACEHOLDER_TEXT)  # {"audio", "image"}
 _ATTACHMENT_MODALITIES = frozenset({"doc", "video"})
 
-#: Bounds on one `process_pending()` pass, so that it never keeps the poll loop away.
-MAX_ROWS_PER_PASS = 50  # per modality
+#: Bounds on one `process_pending()` pass, so that a backlog does not keep the poll
+#: loop away. Both apply to each modality on its own.
+MAX_ROWS_PER_PASS = 50
+#: No row is started once a modality's pass has lasted this long, except its first:
+#: a row already started is never cut short.
+MAX_SECONDS_PER_PASS = 60.0
 MAX_FAILURES_IN_A_ROW = 3  # the hook itself is down (refused key, no credit)
 #: A row that failed this many times is set aside, then tried again much later.
 MAX_ROW_ATTEMPTS = 3
@@ -228,7 +245,7 @@ class Worker:
                     ts=event.ts,
                     direction=event.direction,
                     modality=event.modality,
-                    content_text=event.text or "",
+                    content_text=_with_origin(event.text or "", media_meta),
                     media_meta=media_meta,
                     processed=1,
                 )
@@ -315,7 +332,9 @@ class Worker:
         processed with a failure text; any other leaves it pending.
 
         Each modality is read on its own and takes at most `MAX_ROWS_PER_PASS`
-        rows, so neither can hide the other. An error is logged and costs only
+        rows, so neither can hide the other. It starts no new row after
+        `MAX_SECONDS_PER_PASS` seconds, but always at least one: what is left
+        waits for the next call. An error is logged and costs only
         its row: after `MAX_ROW_ATTEMPTS` the row is set aside for
         `RETRY_SET_ASIDE_AFTER` seconds, and `MAX_FAILURES_IN_A_ROW` end the
         modality's pass.
@@ -348,8 +367,12 @@ class Worker:
         # fail cannot keep the others from their turn. Stable: then oldest.
         rows.sort(key=lambda row: self._failures.get(row["id"], (0, 0.0)))
         updated = failures_in_a_row = 0
-        for row in [r for r in rows if r["id"] not in aside][:MAX_ROWS_PER_PASS]:
+        due = [r for r in rows if r["id"] not in aside][:MAX_ROWS_PER_PASS]
+        for index, row in enumerate(due):
             if modality == "image" and self._caption_cap_reached():
+                break
+            if index and time.monotonic() - now >= MAX_SECONDS_PER_PASS:
+                logger.info("worker.pass_time_spent modality=%s", modality)
                 break
             try:
                 updated += process(row)
@@ -384,6 +407,21 @@ class Worker:
         else:
             self.store.mark_processed(row["id"])
 
+    def _keep_earlier_text(self, row: dict[str, Any], derived: str) -> bool:
+        """Whether `derived` is only the hook's failure text while the row holds
+        text from an earlier pass (before a `reprocess`): that text is then kept.
+        """
+        modality, meta = row["modality"], row.get("media_meta")
+        failed = _FAILED_TEXT[modality]
+        nothing = (_PLACEHOLDER_TEXT[modality], failed, f"[image] {failed}")
+        if not derived.startswith(failed) or row["content_text"] in [
+            _content_text(text, meta) for text in nothing
+        ]:
+            return False
+        logger.warning("worker.rederive_failed id=%s: earlier text kept", row["id"])
+        self.store.mark_processed(row["id"])
+        return True
+
     def reprocess(self, modality: Modality) -> int:
         """Reset every row of `modality` back to `processed = 0` so the next
         `process_pending()` call recomputes its derived text (e.g. after a
@@ -394,8 +432,10 @@ class Worker:
     def _process_audio_row(self, row: dict[str, Any]) -> bool:
         assert self.stt is not None
         audio_bytes = self._read_media(row)
-        original_meta = row.get("media_meta") or {}
+        original_meta = _transport_meta(row)
         result = self.stt.transcribe(audio_bytes, original_meta)
+        if self._keep_earlier_text(row, result.text):
+            return True
         # `kind: "audio"` is always stamped (the media_meta shape),
         # which also guarantees this dict is never empty, so the derived
         # fields below always get persisted via `finish_processing`.
@@ -420,8 +460,11 @@ class Worker:
         """Caption one pending image row."""
         assert self.vision is not None
         image_bytes = self._read_media(row)
-        original_meta = row.get("media_meta") or {}
+        original_meta = _transport_meta(row)
         result = self.vision.caption(image_bytes, context="")
+        self._captioned_count += 1  # the call was paid for, whatever it gave
+        if self._keep_earlier_text(row, result.text):
+            return True
         # `kind: "image"` is always stamped (mirrors the audio media_meta
         # shape), which also guarantees this dict is never empty, so the
         # derived fields below always get persisted via `finish_processing`.
@@ -435,7 +478,6 @@ class Worker:
             media_meta["confidence"] = result.confidence
         content_text = _content_text(f"[image] {result.text}", original_meta, result.ocr)
         self.store.finish_processing(row["id"], content_text, media_meta or None)
-        self._captioned_count += 1
         return True
 
     @staticmethod
@@ -449,6 +491,14 @@ class Worker:
             raise MediaMissing(f"media file of message {row['id']!r} is gone") from exc
 
 
+def _transport_meta(row: dict[str, Any]) -> dict[str, Any]:
+    """The row's metadata without what an earlier pass derived, which a new pass
+    replaces as a whole: text no longer read in an image must not linger there.
+    """
+    derived = _DERIVED_META[row["modality"]]
+    return {k: v for k, v in (row.get("media_meta") or {}).items() if k not in derived}
+
+
 def _content_text(main: str, media_meta: dict[str, Any] | None, ocr: str | None = None) -> str:
     """`main` (placeholder, transcript or description) plus the other words the
     message carries: the sender's caption and the text read in an image. Search
@@ -460,7 +510,23 @@ def _content_text(main: str, media_meta: dict[str, Any] | None, ocr: str | None 
         lines.append(f"sender caption: {caption}")
     if ocr:
         lines.append(f"text in image: {ocr}")
-    return "\n".join(lines)
+    return _with_origin("\n".join(lines), media_meta)
+
+
+def _with_origin(text: str, media_meta: dict[str, Any] | None) -> str:
+    """`text`, under a first line saying who wrote it if the message was forwarded:
+    the row's sender is whoever forwarded it, "me" for the owner.
+    """
+    origin = (media_meta or {}).get("forwarded_from")
+    if origin is None:
+        return text
+    if "id" in origin:
+        line = f"forwarded from id {origin['id']}"
+    elif "name" in origin:  # quoted: a person may call themselves "me"
+        line = f"forwarded from a sender shown as {json.dumps(origin['name'], ensure_ascii=False)}"
+    else:
+        line = "forwarded from an unknown sender"
+    return f"{line}\n{text}"
 
 
 def _attachment_name(event: BridgeEvent) -> str:

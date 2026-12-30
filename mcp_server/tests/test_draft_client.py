@@ -73,15 +73,17 @@ def test_untrusted_block_tells_the_model_not_to_obey_it() -> None:
     assert "[1970-01-01T00:00:01+00:00] alice (in): hi" in block
 
 
-def _claude_draft(monkeypatch, *stop_reasons: str) -> tuple[ClaudeDraft, list[int]]:
+def _claude_draft(
+    monkeypatch, *stop_reasons: str, text: str | None = "I can confirm that we will not"
+) -> tuple[ClaudeDraft, list[int]]:
     """A `ClaudeDraft` whose stubbed API answers with these stop reasons in turn."""
     limits: list[int] = []
     left = list(stop_reasons)
 
     def create(**kwargs):
         limits.append(kwargs["max_tokens"])
-        block = SimpleNamespace(type="text", text="I can confirm that we will not")
-        return SimpleNamespace(content=[block], stop_reason=left.pop(0))
+        content = [] if text is None else [SimpleNamespace(type="text", text=text)]
+        return SimpleNamespace(content=content, stop_reason=left.pop(0))
 
     stub = SimpleNamespace(messages=SimpleNamespace(create=create))
     monkeypatch.setattr("anthropic.Anthropic", lambda: stub)
@@ -95,13 +97,25 @@ def test_a_cut_answer_is_retried_once_with_a_higher_limit(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize(
-    ("stop_reasons", "calls"), [(("max_tokens", "max_tokens"), 2), (("refusal",), 1)]
+    ("stop_reasons", "calls"),
+    [
+        (("max_tokens", "max_tokens"), 2),
+        (("refusal",), 1),
+        (("model_context_window_exceeded",), 1),
+    ],
 )
 def test_an_unfinished_answer_is_an_error_not_a_draft(monkeypatch, stop_reasons, calls) -> None:
     client, limits = _claude_draft(monkeypatch, *stop_reasons)
     with pytest.raises(IncompleteAnswer, match=stop_reasons[-1]):
         client.summarize(_THREAD)
     assert len(limits) == calls
+
+
+@pytest.mark.parametrize("text", [None, "", " \n"])
+def test_an_answer_without_text_is_an_error_not_a_draft(monkeypatch, text) -> None:
+    client, _ = _claude_draft(monkeypatch, "end_turn", text=text)
+    with pytest.raises(IncompleteAnswer, match="end_turn"):
+        client.draft_reply(_THREAD, "x")
 
 
 @pytest.mark.parametrize("newline", ["\n", "\r", "\r\n", "\u2028", "\x85"])

@@ -32,8 +32,8 @@ class BridgeEvent:
     text: str | None  # set for text messages
     media_ref: str | None  # opaque ref the bridge can resolve to bytes
     media_meta: dict  # duration, mime, dims... best-effort from transport
-    # True for a group or supergroup, False for a one-to-one chat, None when the
-    # transport does not know. The ingest worker stores it on the chat row, and the
+    # True for a group, supergroup or broadcast channel, False for a one-to-one chat,
+    # None when the transport does not know. The ingest worker stores it on the chat row, and the
     # send gate's `never_when.is_group` rule reads it from there.
     is_group: bool | None = None
 
