@@ -147,6 +147,14 @@ _CODE_NUMBER_RE = re.compile(
     r"\b(?:code|pin)\b\s*(?:(?:[:=#-]|is|est)\s*){0,2}"
     r"(?:\d(?:[ -]?\d){3,7}|\d{2,4}[ .\-]\d{2,4})\b"
 )
+# "code" or "PIN" (or the plural) near a short code, in either order and with any
+# words between: 4-8 letters and digits, at least 2 of them digits, at most 40
+# characters away. Read with quotes and Markdown marks blanked out.
+_CODE_WORD = r"\b(?:codes?|pins?)\b"
+_SHORT_CODE = r"(?<![a-z0-9])(?=(?:[a-z]*\d){2})[a-z0-9]{4,8}(?![a-z0-9])"
+_GAP = r"[\s\S]{0,40}?"
+_CODE_NEARBY_RE = re.compile(rf"{_CODE_WORD}{_GAP}{_SHORT_CODE}|{_SHORT_CODE}{_GAP}{_CODE_WORD}")
+_QUOTES_AND_MARKS = str.maketrans(dict.fromkeys("\"'`*_~“”‘’«»", " "))
 _CREDENTIAL_KEYWORDS: tuple[str, ...] = (
     "iban",
     "password",
@@ -241,6 +249,8 @@ def _match_content(text: str) -> str | None:
             return f"credential/finance keyword {keyword!r}"
     if _CREDENTIAL_WORDS_RE.search(text):
         return "credential abbreviation"
+    if _CODE_NEARBY_RE.search(text.translate(_QUOTES_AND_MARKS)):
+        return "short code near the word code or PIN"
     return None
 
 

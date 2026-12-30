@@ -42,6 +42,7 @@ Drafts:
 - A message could be sent twice after an error that followed its delivery.
 - A mistyped policy (`"enabled": "false"`, a misspelt rule) dropped the guard and sent the message.
 - Some amounts and codes passed the content rule (`EUR 300`, `300k€`, an IBAN over several lines, "the code is: 604417", a card number followed by its expiry).
+- A code passed the content rule when words, quotes or Markdown marks stood between it and "code" or "PIN", when it came before the word, after "codes", or when it held letters.
 - The approval console cut a long text before a single release, and showed little about the target chat.
 - Drafts, analyses and summaries read the conversation newest first, and a line break in a message could look like another speaker.
 - A cut draft or caption passed for a complete one, and some configurable models were sent request fields they reject.

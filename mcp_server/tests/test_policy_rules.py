@@ -77,6 +77,38 @@ def test_french_and_accent_variants_are_caught(variant: str) -> None:
     assert contains_money_or_credentials(variant) is not None
 
 
+# -- a short code near "code" or "PIN" -------------------------------------------------
+
+NEARBY = "short code near the word code or PIN"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "code " + "x" * 38 + " 4829",  # 40 characters between
+        "4829 " + "x" * 38 + " code",
+        "the pin is surely a1b2",  # 4 characters, 2 digits
+        "the pin is surely abcdef12",  # 8 characters
+    ],
+)
+def test_a_short_code_near_the_word_is_caught(text: str) -> None:
+    assert contains_money_or_credentials(text) == NEARBY
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "code " + "x" * 39 + " 4829",  # 41 characters between
+        "4829 " + "x" * 39 + " code",
+        "the pin is surely a12",  # 3 characters
+        "the pin is surely abcdefg12",  # 9 characters
+        "the pin is surely abc1",  # a single digit
+    ],
+)
+def test_what_is_not_a_short_code_near_the_word_passes(text: str) -> None:
+    assert contains_money_or_credentials(text) is None
+
+
 # -- card numbers: 13 to 19 digits ---------------------------------------------------
 
 
