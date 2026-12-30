@@ -90,3 +90,12 @@ def test_the_security_note_lists_the_codes_the_content_rules_still_miss() -> Non
     line = _line("SECURITY.md", "- Content rules are a keyword/regex denylist")
     assert "a code more than 40 characters away" in line
     assert "a grouped one away from it" in line
+
+
+def test_the_readme_counts_the_bypasses_pinned_as_strict_xfails() -> None:
+    """The pass counts move with every commit; the number of documented bypasses is a claim."""
+    from test_policy_bypass import STILL_MISSED
+
+    row = _line("README.md", "| MCP server (incl. shared tests) |")
+    assert f"{len(STILL_MISSED)} xfailed**" in row
+    assert f"the {len(STILL_MISSED)} xfails" in row

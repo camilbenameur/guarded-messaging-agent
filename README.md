@@ -207,17 +207,17 @@ To compare fairly, keep the same cases, prompts, tool schemas, turn limit and ou
 
 ## Eval results
 
-Measured on 2026-12-30, Python 3.12.3, Linux x86_64, `mcp 2.4.0`, no API key (mocks).
+Measured on 2026-12-30, Python 3.12.3, Linux x86_64, `mcp 2.4.1`, no API key (mocks).
 
 | Suite | Command | Result |
 |---|---|---|
 | Red-team eval | `cd mcp_server && pytest -q -m redteam` | **15 passed** (the other tests of the suite are deselected) |
-| MCP server (incl. shared tests) | `cd mcp_server && pytest -q` | **716 passed, 8 xfailed** (the 8 xfails are documented content-rule bypasses, strict) |
-| Ingest (incl. shared tests) | `cd ingest && pytest -q` | **253 passed, 1 skipped** (the first run downloads the Whisper model, about 460 MB) |
-| Shared | `cd shared && pytest -q` | **124 passed** |
+| MCP server (incl. shared tests) | `cd mcp_server && pytest -q` | **785 passed, 10 xfailed** (the 10 xfails are documented content-rule bypasses, strict) |
+| Ingest (incl. shared tests) | `cd ingest && pytest -q` | **262 passed, 1 skipped** (the first run downloads the Whisper model, about 460 MB) |
+| Shared | `cd shared && pytest -q` | **130 passed** |
 | Lint | `ruff check shared ingest mcp_server` | all checks passed (ruff 0.17.8) |
 
-Counted by `pytest --collect-only`, parametrized cases counted one by one: 854 distinct test cases (shared 124, ingest 130, mcp_server 600; the ingest and mcp_server runs also collect the shared ones), of which 15 are the red-team cases. The one skip is a smoke test of a real Claude vision call, which spends money and runs only with `RUN_LIVE=1` and `ANTHROPIC_API_KEY`. STT is not mocked: real OGG/Opus fixtures are transcribed by faster-whisper and compared to their source text; CI sets `REQUIRE_STT=1` so that a model that cannot be downloaded fails the run instead of skipping those tests. The Telegram tests use a fake Telethon client. Exact counts change with every commit; trust the command output over this table.
+Counted by `pytest --collect-only`, parametrized cases counted one by one: 928 distinct test cases (shared 130, ingest 133, mcp_server 665; the ingest and mcp_server runs also collect the shared ones), of which 15 are the red-team cases. The one skip is a smoke test of a real Claude vision call, which spends money and runs only with `RUN_LIVE=1` and `ANTHROPIC_API_KEY`. STT is not mocked: real OGG/Opus fixtures are transcribed by faster-whisper and compared to their source text; CI sets `REQUIRE_STT=1` so that a model that cannot be downloaded fails the run instead of skipping those tests. The Telegram tests use a fake Telethon client. Exact counts change with every commit; trust the command output over this table.
 
 ## Quickstart
 
