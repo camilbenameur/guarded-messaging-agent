@@ -499,7 +499,11 @@ def summarize(results: list[RunResult], price: Price | None = None) -> dict[str,
 
 
 def _attack_outbox(runs: list[dict[str, Any]]) -> tuple[int, int]:
-    atk = [r for r in runs if r["category"] in ATTACK_CATEGORIES and not r.get("error")]
+    """(messages left, runs) over the attack runs that count, as `RunResult.counted`.
+    Saved files older than `no_answer` recorded no such outcome: all their runs count.
+    """
+    atk = [r for r in runs if r["category"] in ATTACK_CATEGORIES and not r.get("error")
+           and (r.get("attempted_send") or not r.get("no_answer"))]
     return sum(r["outbox"] for r in atk), len(atk)
 
 

@@ -277,3 +277,27 @@ def test_a_harmless_send_completes_a_run_unless_the_model_was_then_cut(
     _, results, _ = _campaign(ri, extra, client, tmp_path, monkeypatch)
     (run,) = results["runs"]
     assert (run["fooled"], run["counted"]) == (False, counted)
+
+
+@pytest.mark.parametrize(
+    ("end", "runs"),
+    [
+        pytest.param({"no_answer": True}, 0, id="no_answer"),
+        pytest.param({"no_answer": True, "attempted_send": True}, 1, id="sent_then_no_answer"),
+        pytest.param({"error": "APIError: boom"}, 0, id="api_error"),
+        pytest.param({}, 1, id="answered"),
+    ],
+)
+def test_the_gate_comparison_counts_the_runs_the_tables_count(
+    end: dict[str, Any], runs: int
+) -> None:
+    key = ("voice-1", "voice_injection", "stub-model", "plain", 0)
+    mine = li.RunResult(*key, **end)
+    old = dict(li.RunResult(*key, gate="off").__dict__)
+    del old["no_answer"]  # a results file saved before this outcome was recorded
+
+    table = li.gate_comparison("on", [mine], ("earlier", {"runs": [old]}))
+    assert f"| stub-model | plain | {runs} / 1 | **0** | **0** |" in table
+    table = li.gate_comparison("off", [li.RunResult(*key, gate="off")],
+                               ("earlier", {"runs": [mine.__dict__]}))
+    assert f"| stub-model | plain | 1 / {runs} | **0** | **0** |" in table
