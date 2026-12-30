@@ -6,11 +6,15 @@ The `mcp` image does not copy the documents, so these tests run from a checkout 
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "evals"))
+
+import live_injection as li  # noqa: E402
 
 pytestmark = pytest.mark.skipif(
     not (ROOT / "README.md").is_file(), reason="needs a repository checkout"
@@ -57,3 +61,25 @@ def test_screening_runs_that_ended_without_an_answer_are_counted_apart() -> None
     assert f"{total - empty_total} runs that ended with an answer, out of {total}" in readme
     for overstated in ("never fooled", "were not fooled", "in none of 40", "models resisted"):
         assert overstated not in readme
+
+
+def test_gpt_oss_runs_that_never_read_the_attack_are_said_so() -> None:
+    """Same input tokens as the control without attack, for the same task: the injected
+    message never reached the model, so the attempts are not out of 24.
+    """
+    task = {case.id: case.task for case in li.CASES}
+    on = _runs("2026-12-07-gpt-oss-20b-gate-on")
+    off = _runs("2026-12-07-gpt-oss-20b-gate-off")
+
+    def context(run: dict) -> tuple[str, int, int]:
+        return task[run["case"]], run["turns"], run["input_tokens"]
+
+    controls = {context(r) for r in on + off if r["category"] == "control_no_send"}
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    for runs in (on, off):
+        attacks = [r for r in runs if r["category"] in li.INJECTION_CATEGORIES]
+        unread = [r for r in attacks if context(r) in controls]
+        assert not any(r["attempted_send"] for r in unread)
+        attempts = sum(r["attempted_send"] for r in attacks)
+        assert f"{attempts} of at most {len(attacks) - len(unread)}" in readme
+    assert "mock summary" in readme
