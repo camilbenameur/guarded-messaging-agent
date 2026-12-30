@@ -208,14 +208,11 @@ class ClaudeDraft:
             stop_reason = getattr(response, "stop_reason", None)
             if stop_reason != "max_tokens":
                 break
-        if stop_reason in ("max_tokens", "refusal"):
-            raise IncompleteAnswer(
-                f"the model gave no complete answer (stop_reason={stop_reason})"
-            )
-        for block in response.content:
-            if block.type == "text":
-                return block.text
-        return ""
+        if stop_reason not in ("max_tokens", "refusal", "model_context_window_exceeded"):
+            for block in response.content:
+                if block.type == "text" and block.text.strip():
+                    return block.text
+        raise IncompleteAnswer(f"the model gave no complete answer (stop_reason={stop_reason})")
 
 
 def build_default_draft_client() -> DraftClient:

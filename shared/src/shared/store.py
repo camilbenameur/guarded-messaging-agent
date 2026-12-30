@@ -624,7 +624,8 @@ class Store:
     ) -> int:
         """Park a send request as `status='pending'` and return its queue id.
         Only `mcp_server.gate.SendGate` writes here — the queue is the
-        human-approval half of the send gate.
+        human-approval half of the send gate. The `send_queued` audit row is
+        written in the same transaction: neither exists without the other.
         """
         row_ts = int(time.time()) if ts is None else ts
         with self._cursor() as cur:
@@ -637,6 +638,8 @@ class Store:
             )
             lastrowid = cur.lastrowid
             assert lastrowid is not None  # INSERT always assigns a rowid
+            payload = {"text": text, "reason": reason, "queue_id": lastrowid}
+            self._insert_audit(cur, "send_queued", chat_id, payload, None, row_ts)
             return lastrowid
 
     def get_queued_send(self, queue_id: int) -> dict[str, Any] | None:
@@ -668,57 +671,58 @@ class Store:
             ).fetchone()
         return row[0]
 
-    def claim_queued_send(self, queue_id: int) -> bool:
+    def claim_queued_send(self, queue_id: int, ts: int | None = None) -> bool:
         """Atomically move one row `pending` -> `sending`. Exactly one caller
         can win the claim, even across processes (it is a single conditional
         UPDATE); only the winner may call the bridge. Returns False if the
-        row is unknown or no longer pending.
-        """
-        with self._cursor() as cur:
-            cur.execute(
-                "UPDATE send_queue SET status = 'sending' WHERE id = ? AND status = 'pending'",
-                (queue_id,),
-            )
-            return cur.rowcount > 0
-
-    def release_queued_send(self, queue_id: int) -> bool:
-        """Undo a claim after the bridge raised: `sending` -> `pending`, so a
-        human can retry. A row that crashed mid-send is left in `sending` and
-        is never retried automatically (it may have been delivered).
-        """
-        with self._cursor() as cur:
-            cur.execute(
-                "UPDATE send_queue SET status = 'pending' WHERE id = ? AND status = 'sending'",
-                (queue_id,),
-            )
-            return cur.rowcount > 0
-
-    def resolve_queued_send(
-        self,
-        queue_id: int,
-        status: str,
-        approved_by: str | None = None,
-        sent_message_id: str | None = None,
-        ts: int | None = None,
-        from_status: str = "pending",
-    ) -> bool:
-        """Transition one queue row from `from_status` (default `'pending'`;
-        a released send is finalized from `'sending'`) to `status`
-        ('approved' | 'rejected'). The `AND status = ?` guard makes the
-        transition atomic: a row is resolved at most once; returns False if
-        it was in another state (or the id is unknown).
+        row is unknown or no longer pending. `resolved_ts` holds the time of the
+        claim until the row is closed: `created_ts` may be days older.
         """
         row_ts = int(time.time()) if ts is None else ts
         with self._cursor() as cur:
             cur.execute(
-                """
-                UPDATE send_queue
-                SET status = ?, approved_by = ?, sent_message_id = ?, resolved_ts = ?
-                WHERE id = ? AND status = ?
-                """,
-                (status, approved_by, sent_message_id, row_ts, queue_id, from_status),
+                "UPDATE send_queue SET status = 'sending', resolved_ts = ? "
+                "WHERE id = ? AND status = 'pending'",
+                (row_ts, queue_id),
             )
             return cur.rowcount > 0
+
+    def release_queued_send(
+        self, queue_id: int, chat_id: str, payload: dict[str, Any], ts: int
+    ) -> bool:
+        """Undo a claim after the bridge raised: `sending` -> `pending`, so a
+        human can retry, and audit the failed attempt. A row that crashed
+        mid-send is left in `sending` and is never retried automatically (it may
+        have been delivered).
+        """
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE send_queue SET status = 'pending', resolved_ts = NULL "
+                "WHERE id = ? AND status = 'sending'",
+                (queue_id,),
+            )
+            released = cur.rowcount > 0
+            if released:
+                self._insert_audit(cur, "send_failed", chat_id, payload, None, ts)
+            return released
+
+    def reject_queued_send(
+        self, queue_id: int, chat_id: str, payload: dict[str, Any], rejected_by: str, ts: int
+    ) -> bool:
+        """Discard one pending row and audit it. The `AND status = 'pending'`
+        guard makes the transition atomic: a row is resolved at most once;
+        returns False if it was in another state (or the id is unknown).
+        """
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE send_queue SET status = 'rejected', approved_by = ?, resolved_ts = ? "
+                "WHERE id = ? AND status = 'pending'",
+                (rejected_by, ts, queue_id),
+            )
+            rejected = cur.rowcount > 0
+            if rejected:
+                self._insert_audit(cur, "send_rejected", chat_id, payload, rejected_by, ts)
+            return rejected
 
     # -- in-flight sends --------------------------------------------------------
     # A send is recorded as a `sending` row *before* the bridge is called, and
@@ -751,12 +755,14 @@ class Store:
                 ).fetchone()[0]
             )
 
-    def find_unclosed_auto_send(self, chat_id: str, text: str, since_ts: int) -> int | None:
-        """Id of an auto send of this text to this chat that was never closed."""
+    def find_unclosed_send(self, chat_id: str, text: str, since_ts: int) -> int | None:
+        """Id of a send of this text to this chat, automatic or released by a human,
+        that started at `since_ts` or later and was never closed.
+        """
         with self._cursor() as cur:
             row = cur.execute(
                 "SELECT id FROM send_queue WHERE status = 'sending' "
-                "AND approved_by = 'auto-policy' AND chat_id = ? AND text = ? AND created_ts >= ? "
+                "AND chat_id = ? AND text = ? AND COALESCE(resolved_ts, created_ts) >= ? "
                 "ORDER BY id DESC LIMIT 1",
                 (chat_id, text, since_ts),
             ).fetchone()

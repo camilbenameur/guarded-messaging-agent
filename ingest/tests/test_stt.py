@@ -26,8 +26,11 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import threading
 import unicodedata
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from shared.fake_bridge import FakeBridge
@@ -162,6 +165,11 @@ def test_transcribes_english_meeting_clip_with_duration_and_confidence(
 # -- robustness: empty/corrupt audio never poisons the loop --------------------
 
 
+def test_an_empty_whisper_model_means_the_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("WHISPER_MODEL", "")  # `WHISPER_MODEL=` in .env
+    assert WhisperSTT().model_name == stt_module.DEFAULT_MODEL
+
+
 def test_empty_audio_returns_failure_sentinel(stt_instance: WhisperSTT) -> None:
     result = stt_instance.transcribe(b"", {})
     assert result.text == FAILURE_TEXT
@@ -230,6 +238,34 @@ def test_decoded_audio_is_capped_at_max_seconds() -> None:
     assert 0.9 * 16000 <= capped.size <= 1.1 * 16000
 
 
+class _FixedModel:
+    def transcribe(self, audio: object, vad_filter: bool) -> tuple[list, SimpleNamespace]:
+        segment = SimpleNamespace(text=" the first part ", avg_logprob=-0.1)
+        return [segment], SimpleNamespace(duration=1.0, language="en")
+
+
+@pytest.mark.parametrize(
+    ("cap", "text"), [(1, "the first part (truncated)"), (60, "the first part")]
+)
+def test_a_transcript_cut_at_the_cap_says_so(
+    stt_instance: WhisperSTT,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    cap: int,
+    text: str,
+) -> None:
+    def decode(data: bytes) -> bytes:
+        return _ffmpeg_to_pcm16k_mono(data, max_seconds=cap)
+
+    monkeypatch.setattr(stt_module, "MAX_AUDIO_SECONDS", cap)
+    monkeypatch.setattr(stt_module, "_ffmpeg_to_pcm16k_mono", decode)
+    monkeypatch.setattr(stt_instance, "_load_model", _FixedModel)
+    clip = (AUDIO_DIR / "en_meeting.ogg").read_bytes()  # about 2.8 s of speech
+
+    assert stt_instance.transcribe(clip, {}).text == text
+    assert ("audio_truncated" in caplog.text) is (cap == 1)
+
+
 def test_ffmpeg_that_runs_too_long_is_killed_and_transcribe_degrades(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -243,6 +279,36 @@ def test_ffmpeg_that_runs_too_long_is_killed_and_transcribe_degrades(
     monkeypatch.setattr("ingest.stt._ffmpeg_to_pcm16k_mono", too_slow)
     result = WhisperSTT().transcribe(audio_bytes, {})
     assert result.text == FAILURE_TEXT and result.confidence == 0.0
+
+
+_DASH_MANIFEST = """<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT4S"
+     profiles="urn:mpeg:dash:profile:isoff-main:2011">
+<Period><AdaptationSet mimeType="audio/mp4"><Representation id="a" bandwidth="1000">
+<SegmentList duration="4"><Initialization sourceURL="{url}/init"/><SegmentURL media="{url}/1"/>
+</SegmentList></Representation></AdaptationSet></Period></MPD>"""
+
+
+def test_a_manifest_sent_as_a_voice_note_makes_no_request(stt_instance: WhisperSTT) -> None:
+    """Anyone can send a voice note, so its bytes must not choose a URL to fetch."""
+    hits: list[str] = []
+
+    class Recorder(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            hits.append(self.path)
+            self.send_error(404)
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Recorder) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        manifest = _DASH_MANIFEST.format(url=f"http://127.0.0.1:{server.server_port}")
+        result = stt_instance.transcribe(manifest.encode(), {})
+        server.shutdown()
+
+    assert hits == []
+    assert result.text == FAILURE_TEXT
 
 
 def test_a_model_load_failure_logs_its_cause(

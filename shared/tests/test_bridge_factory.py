@@ -33,6 +33,12 @@ def test_telegram_builds_without_network(tmp_path):
         {"BRIDGE": "telegram"},
         {"BRIDGE": "telegram", "TELEGRAM_API_ID": "x", "TELEGRAM_API_HASH": "h"},
         {"BRIDGE": "carrier-pigeon"},
+        {
+            "BRIDGE": "telegram",
+            "TELEGRAM_API_ID": "1",
+            "TELEGRAM_API_HASH": "h",
+            "TELEGRAM_BACKFILL_DAYS": "-1",
+        },
     ],
 )
 def test_bad_config(env):

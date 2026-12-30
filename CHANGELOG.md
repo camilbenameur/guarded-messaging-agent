@@ -9,7 +9,7 @@ Sending and policies:
 - A stored auto policy with an unknown key, a wrongly typed value, or a `null` block or `true`/`false` switch is now denied: every send to that chat is refused, not queued. Check your stored policies. A `null` list or number (`sender_in`, `intent_in`, `confidence_min`, `max_auto_per_hour`) still turns that rule off.
 - The money and credentials rule queues more messages. It still does not catch every amount (see Limits in the README).
 - A send that fails without proof that nothing left is reported as `denied` ("may have been delivered") and stays `sending`. It is not offered again. Neither the console nor the MCP tools list or close such a row.
-- For an hour after an auto send that was never closed, the same text to the same chat is queued for a human.
+- For an hour after a send that was never closed, automatic or released from the console, the same text to the same chat is queued for a human, and the reason shown to the approver says that it may already have been delivered.
 - A send waits at most 30 seconds for the Telegram session or for a flood wait. Past that, an auto send is queued and an approved one stays pending.
 - For a custom `Bridge`: `send_text` must raise `SendNotDelivered` when nothing can have left, and `download_media` raises `MediaUnavailable` for media that can never be fetched.
 - `send_message` refuses, and audits, an empty text, a text over 4096 characters and an unknown non-numeric chat id.
@@ -25,12 +25,30 @@ Reading and ingestion:
 - The limit of 500 events per poll is gone, with the `max_events` argument of `TelethonBridge` and `DEFAULT_MAX_EVENTS`.
 - Stored rows are not recomputed. `python -m ingest --reprocess audio` or `image` does it for voice notes and images (images call the API if a key is configured), not for documents or videos.
 
+- `python -m ingest` stops with an error when `MAX_CAPTION_IMAGES` is not a whole number (`1,000`, `1k`). It used to run with no cap on paid captions.
+
 Drafts:
 
 - `draft_reply`, `analyze_conversation` and `summarize_chat` return an error when the model's answer is cut or refused. A cut answer or caption is retried once with a larger limit, which can cost more.
 
 ### Fixed
 
+- A voice note whose bytes are a streaming manifest made ffmpeg request the URLs written in it: the sender could learn the owner's IP address and aim requests at the local network. ffmpeg now accepts audio containers only.
+- `--reprocess` replaced a good transcript or caption with the failure text when the new attempt failed. The earlier text is now kept.
+- Reprocessing kept the old `ocr` or `language` in `media_meta` when the new result had none.
+- `WHISPER_MODEL=` left empty was used as a model name, so every voice note failed. An empty `STORE_DB_PATH`, `MEDIA_DIR` or `INGEST_INTERVAL` now means the default too.
+- One caption request that got no answer could hold up ingestion for about 30 minutes. It is now limited to 120 seconds and one retry.
+- A voice note longer than 15 minutes was cut without a word. Its transcript now ends with `(truncated)`.
+- `python -m ingest` run without Docker ignored `.env`, then stopped on `/store` and `/media`. It now reads `.env` from the current directory (a variable already set wins), and an unusable path gives an error that names the variable to set.
+- The `.env` reader of the commands run on the host kept the first of two identical keys and ignored `export`: `SEND_KILL_SWITCH=1` appended to a copy of `.env.example` did not stop a release from the console. On both points it now reads the file as Compose does.
+- With `TELEGRAM_BACKFILL_DAYS=0` nothing was ever ingested. It now means "from the first poll on", and a negative value is an error.
+- Two Telegram flood waits were not honoured: the one for downloads on a non-premium account, and one received while connecting.
+- A send to the bare number of a supergroup (`1234` for `-1001234`) was judged as an unknown chat, then delivered to that group. The bridge now refuses it.
+- With `TELEGRAM_INCLUDE_CHANNELS=1`, a broadcast channel was stored as "not a group", so `never_when.is_group` let auto sends through. It now counts as a group; a channel stored before this gets the flag with its next message.
+- Queueing a send, rejecting one and taking one back after a failed release wrote the queue and the audit log in two steps. An error between them left a queued send with no audit row, and a caller that asked again queued a second copy.
+- An empty answer, or one cut because the context window was full, was returned and audited as a finished draft. It is now an error, like the other unfinished answers.
+- The eval scripts counted a run that ended without an answer (no text and nothing sent, cut by a token limit, or declined) as one in which the model resisted. Such a run is now left out of the rates and counted as `no answer`. The committed results are not recomputed.
+- A queued text padded with spaces could wrap in the terminal and look like a second queue entry in the approval console. Quotes, runs of spaces and characters drawn blank (Braille blank, Hangul fillers) are now shown escaped.
 - One media file that could never be downloaded (over the size cap, deleted, empty) stopped ingestion for every chat.
 - A message arriving during a poll could be skipped, and a long run of service or unsupported messages could hold the cursor back.
 - A store first used with the fake bridge ingested nothing after switching to Telegram.

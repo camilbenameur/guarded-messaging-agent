@@ -20,6 +20,8 @@ from shared.fake_telethon import FakeChat, FakeMessage, FakeTelegramClient, file
 from shared.store import Message, Store
 from shared.telethon_bridge import TelethonBridge
 
+from ingest.stt import FAILURE_TEXT as STT_FAILURE_TEXT
+from ingest.vision import FALLBACK_TEXT as VISION_FAILURE_TEXT
 from ingest.vision import ClaudeVision
 from ingest.worker import Caption, Transcript, Worker
 
@@ -781,7 +783,7 @@ def _pending_row(store: Store, media_dir: Path, message_id: str, modality: str, 
             ts=ts,
             direction="in",
             modality=modality,  # type: ignore[arg-type]
-            content_text="[placeholder]",
+            content_text="[image]" if modality == "image" else "[voice note]",
             media_path=str(path),
             processed=0,
         )
@@ -1245,3 +1247,142 @@ def test_a_hook_that_keeps_failing_is_not_called_for_every_pending_row(
     calls.clear()
     assert worker.process_pending() == 1
     assert calls == [b"3", b"4", b"0", b"1", b"2"]  # untried rows first
+
+
+# -- a second pass that fails does not cost the text of the first one ------------------
+
+
+class _OneStt:
+    def __init__(self, result: Transcript) -> None:
+        self.result = result
+
+    def transcribe(self, audio_bytes: bytes, media_meta: dict) -> Transcript:
+        return self.result
+
+
+class _OneVision:
+    def __init__(self, result: Caption) -> None:
+        self.result = result
+
+    def caption(self, image_bytes: bytes, context: str) -> Caption:
+        return self.result
+
+
+def _derive(store: Store, media_dir: Path, hook: object) -> tuple[Worker, str]:
+    name = "stt" if isinstance(hook, _OneStt) else "vision"
+    worker = Worker(None, store, media_dir=media_dir, **{name: hook})  # type: ignore[arg-type]
+    assert worker.process_pending() == 1
+    row = store.get_message("m1")
+    assert row is not None and row["processed"] == 1
+    return worker, row["content_text"]
+
+
+@pytest.mark.parametrize(
+    ("modality", "good", "failed", "kept"),
+    [
+        (
+            "audio",
+            _OneStt(Transcript("meet at the station")),
+            _OneStt(Transcript(STT_FAILURE_TEXT)),
+            "meet at the station",
+        ),
+        (
+            "image",
+            _OneVision(Caption("a door")),
+            _OneVision(Caption(VISION_FAILURE_TEXT)),
+            "[image] a door",
+        ),
+        (
+            "image",
+            _OneVision(Caption("a door")),
+            _OneVision(Caption(f"{VISION_FAILURE_TEXT} (truncated)")),
+            "[image] a door",
+        ),
+    ],
+)
+def test_a_failed_reprocess_keeps_the_earlier_text(
+    store: Store, media_dir: Path, modality: str, good: object, failed: object, kept: str
+) -> None:
+    _pending_row(store, media_dir, "m1", modality, 1)
+    worker, text = _derive(store, media_dir, good)
+    assert text == kept
+
+    worker.reprocess(modality)  # type: ignore[arg-type]
+    worker, text = _derive(store, media_dir, failed)
+
+    assert text == kept
+    assert store.list_pending() == []
+    assert worker._captioned_count == (1 if modality == "image" else 0)  # the call still counts
+
+
+@pytest.mark.parametrize(
+    ("modality", "failed", "good", "before", "after"),
+    [
+        (
+            "audio",
+            _OneStt(Transcript(STT_FAILURE_TEXT)),
+            _OneStt(Transcript("hello")),
+            STT_FAILURE_TEXT,
+            "hello",
+        ),
+        (
+            "image",
+            _OneVision(Caption(VISION_FAILURE_TEXT)),
+            _OneVision(Caption("a door")),
+            f"[image] {VISION_FAILURE_TEXT}",
+            "[image] a door",
+        ),
+    ],
+)
+def test_a_first_failure_is_stored_and_a_later_success_replaces_it(
+    store: Store,
+    media_dir: Path,
+    modality: str,
+    failed: object,
+    good: object,
+    before: str,
+    after: str,
+) -> None:
+    _pending_row(store, media_dir, "m1", modality, 1)
+    assert _derive(store, media_dir, failed)[1] == before
+    for hook, expected in ((failed, before), (good, after)):
+        store.reset_processed(modality)  # type: ignore[arg-type]
+        assert _derive(store, media_dir, hook)[1] == expected
+
+
+@pytest.mark.parametrize(
+    ("modality", "first", "second", "gone"),
+    [
+        ("audio", _OneStt(Transcript("oui", "fr", 0.9, 3.0)), _OneStt(Transcript("yes")), "fr"),
+        ("image", _OneVision(Caption("a sign", "EXIT 42")), _OneVision(Caption("a door")), "42"),
+    ],
+)
+def test_a_new_pass_leaves_no_metadata_of_the_old_one(
+    store: Store, media_dir: Path, modality: str, first: object, second: object, gone: str
+) -> None:
+    transport = {"mime": "x/y", "duration_s": 3, "caption": "look"}
+    path = media_dir / "m1"
+    path.write_bytes(b"data")
+    store.upsert_message(
+        Message(
+            id="m1",
+            chat_id="c",
+            sender_id="s",
+            ts=1,
+            direction="in",
+            modality=modality,  # type: ignore[arg-type]
+            content_text=f"[{'image' if modality == 'image' else 'voice note'}]",
+            media_path=str(path),
+            media_meta=transport,
+            processed=0,
+        )
+    )
+    _derive(store, media_dir, first)
+    assert gone in str(store.get_message("m1"))
+
+    store.reset_processed(modality)  # type: ignore[arg-type]
+    _derive(store, media_dir, second)
+
+    row = store.get_message("m1")
+    assert row is not None and gone not in str(row)
+    assert row["media_meta"] == {**transport, "kind": modality}

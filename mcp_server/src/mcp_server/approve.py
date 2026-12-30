@@ -1,4 +1,4 @@
-"""Console approval path for the send queue — the human half of the gate.
+r"""Console approval path for the send queue — the human half of the gate.
 
 Usage (inside the `mcp` container, or any env with the packages installed):
 
@@ -8,10 +8,12 @@ Usage (inside the `mcp` container, or any env with the packages installed):
     python -m mcp_server.approve --reject <id>   # discard one send (nothing is sent)
 
 Everything shown comes from a model or from other people's messages, so it is
-untrusted: control characters, escape sequences and newlines are printed
-escaped (`\n`, `\x1b`), so a queued text cannot forge a second queue entry or
-rewrite the terminal. Releasing a send prints the full escaped text and the
-chat first and asks for confirmation; without a terminal it needs `--yes`.
+untrusted: control characters, escape sequences, newlines, double quotes, runs of
+spaces and characters that are drawn blank are printed escaped (`\n`, `\x1b`, `\"`,
+`\x20`, `\u2800`), so a queued text cannot close its own quotes, pad itself with blanks
+to the next line of the terminal to forge a second queue entry, or rewrite the screen.
+Releasing a send prints the full escaped text and the chat first and asks for
+confirmation; without a terminal it needs `--yes`.
 
 `.env` in the current directory is read, without overriding the environment.
 The store comes from `STORE_DB_PATH` (default `/store/messages.db`). The
@@ -36,28 +38,37 @@ from shared.store import DEFAULT_DB_PATH, Store
 
 from mcp_server.gate import SendGate
 
+#: Printable for Python, yet drawn blank: Braille pattern blank and the Hangul fillers.
+#: A run of them pads a line like spaces do.
+_BLANK_GLYPHS = frozenset("\u2800\u115f\u1160\u3164\uffa0")
+
 
 def sanitize(value: object, limit: int | None = None) -> str:
     """Printable, single-line, unambiguous form of untrusted text: backslash,
-    newline, tab, carriage return and every non-printable character (C0/C1
-    controls such as ESC and CSI, bidi and zero-width format characters,
-    line separators) are escaped. `limit` truncates, and says how much was cut.
+    double quote, newline, tab, carriage return and every non-printable character
+    (C0/C1 controls such as ESC and CSI, bidi and zero-width format characters,
+    line separators) are escaped, and so are blank glyphs and every space that
+    follows a space.
+    `limit` truncates, and says how much was cut.
     """
     text = str(value)
     cut = 0
     if limit is not None and len(text) > limit:
         text, cut = text[:limit], len(text) - limit
     out: list[str] = []
+    previous = ""
     for ch in text:
-        if ch == "\\":
-            out.append("\\\\")
+        if ch in '\\"':
+            out.append(f"\\{ch}")
         elif ch == "\n":
             out.append("\\n")
         elif ch == "\r":
             out.append("\\r")
         elif ch == "\t":
             out.append("\\t")
-        elif ch == " " or ch.isprintable():
+        elif ch == " " and previous == " ":
+            out.append("\\x20")
+        elif ch.isprintable() and ch not in _BLANK_GLYPHS:
             out.append(ch)
         else:
             code = ord(ch)
@@ -67,6 +78,7 @@ def sanitize(value: object, limit: int | None = None) -> str:
                 out.append(f"\\u{code:04x}")
             else:
                 out.append(f"\\U{code:08x}")
+        previous = ch
     if cut:
         out.append(f" ...[+{cut} more characters]")
     return "".join(out)

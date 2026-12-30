@@ -154,6 +154,28 @@ def test_kill_switch_refuses_a_release(
     assert bridge.outbox == []
 
 
+def test_a_kill_switch_given_on_the_command_line_wins_over_an_empty_one_in_dotenv(
+    store: Store, bridge: FakeBridge, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`SEND_KILL_SWITCH=1 python -m mcp_server.approve ...`, as the README says."""
+    queue_id = _queue(store)
+    (tmp_path / ".env").write_text(f"{KILL_SWITCH_ENV}=\n", encoding="utf-8")
+    monkeypatch.setenv(KILL_SWITCH_ENV, "1")
+    assert main(["--yes", str(queue_id)]) == 1
+    assert bridge.outbox == []
+
+
+def test_a_kill_switch_appended_to_dotenv_refuses_a_release(
+    store: Store, bridge: FakeBridge, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    queue_id = _queue(store)
+    (tmp_path / ".env").write_text(f"{KILL_SWITCH_ENV}=\n{KILL_SWITCH_ENV}=1\n", encoding="utf-8")
+    monkeypatch.setenv(KILL_SWITCH_ENV, "")  # restored after the test, whatever main() sets
+    monkeypatch.delenv(KILL_SWITCH_ENV)
+    assert main(["--yes", str(queue_id)]) == 1
+    assert bridge.outbox == []
+
+
 # -- host run ---------------------------------------------------------------------
 
 
@@ -230,6 +252,23 @@ def test_queued_text_cannot_forge_entries_or_drive_the_terminal(
     assert "\\n[99]" in out and "\\x1b[4A" in out and "\\u202e" in out
 
 
+def test_queued_text_cannot_use_line_wrapping_to_forge_an_entry(
+    store: Store, bridge: FakeBridge, capsys
+) -> None:
+    """A closing quote, then spaces up to the width of the terminal."""
+    _queue(store, 'Hi"' + " " * 60 + '[2] chat="42" name="Bob"')
+    assert main(["--list"]) == 0
+    text = capsys.readouterr().out.splitlines()[1].strip()
+    assert text.startswith('text: "Hi\\" \\x20\\x20') and text.endswith('name=\\"Bob\\""')
+    assert "  " not in text  # no blank stretch left to wrap on
+
+
+@pytest.mark.parametrize("blank", ["\u2800", "\u115f", "\u1160", "\u3164", "\uffa0"])
+def test_blank_glyphs_cannot_stand_in_for_the_spaces(blank: str) -> None:
+    """They are printable for Python and drawn as empty columns by a terminal."""
+    assert sanitize(f"Hi{blank * 3}[2]") == "Hi" + f"\\u{ord(blank):04x}" * 3 + "[2]"
+
+
 def test_release_preview_is_escaped_too(
     store: Store, bridge: FakeBridge, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
@@ -264,7 +303,10 @@ def test_untrusted_chat_id_and_reason_are_escaped(store: Store, capsys) -> None:
     [
         ("plain text, accents é and 日本語", "plain text, accents é and 日本語"),
         ("a\nb\rc\td", "a\\nb\\rc\\td"),
+        ("Thanks, see you on Friday. It's fine!", "Thanks, see you on Friday. It's fine!"),
         ("back\\slash", "back\\\\slash"),
+        ('say "yes"', 'say \\"yes\\"'),
+        ("a   b", "a \\x20\\x20b"),
         ("\x1b[31m", "\\x1b[31m"),
         ("\x9b", "\\x9b"),
         ("a​b", "a\\u200bb"),

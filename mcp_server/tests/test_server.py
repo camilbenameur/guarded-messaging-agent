@@ -7,6 +7,7 @@ call (the server under test is built with `MockDraft` — see
 
 from __future__ import annotations
 
+import httpx
 import pytest
 from conftest import SEARCH_MARKER
 from mcp import ClientSession
@@ -45,6 +46,31 @@ async def test_lists_all_tools(mcp_server_url: str) -> None:
             tools = await session.list_tools()
             names = {tool.name for tool in tools.tools}
             assert names == EXPECTED_TOOLS  # a new tool is a reviewed change
+
+
+@pytest.mark.parametrize(
+    ("headers", "status"),
+    [
+        ({}, 200),
+        ({"Host": "rebound.example:8808"}, 421),
+        ({"Origin": "http://rebound.example:8808"}, 403),
+    ],
+    ids=["local", "foreign-host", "foreign-origin"],
+)
+async def test_a_page_that_rebinds_its_dns_name_to_localhost_is_refused(
+    mcp_server_url: str, headers: dict[str, str], status: int
+) -> None:
+    """The server has no authentication: the SDK's Host and Origin check is what keeps
+    a web page open in the owner's browser from reading the store.
+    """
+    async with httpx.AsyncClient() as client:
+        response = await client.post(
+            f"{mcp_server_url}/mcp",
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            headers={"Accept": "application/json, text/event-stream", **headers},
+        )
+    assert response.status_code == status
+    assert ("list_chats" in response.text) is (status == 200)
 
 
 async def test_search_messages_returns_seeded_rows(mcp_server_url: str) -> None:

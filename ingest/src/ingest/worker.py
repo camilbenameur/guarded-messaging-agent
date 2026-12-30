@@ -49,15 +49,21 @@ DEFAULT_CURSOR_KEY = "default"
 _ENV_MAX_CAPTION_IMAGES = "MAX_CAPTION_IMAGES"
 
 
+class ConfigError(ValueError):
+    """A setting the worker cannot run with."""
+
+
 def _default_max_caption_images() -> int | None:
     raw = os.environ.get(_ENV_MAX_CAPTION_IMAGES)
     if not raw:
         return None
     try:
         return int(raw)
-    except ValueError:
-        logger.warning("worker.invalid_max_caption_images_env", extra={"value": raw})
-        return None
+    except ValueError:  # reading it as "no cap" would lift the guard on paid calls
+        raise ConfigError(
+            f"{_ENV_MAX_CAPTION_IMAGES} must be a whole number, got {raw!r}."
+        ) from None
+
 
 # Placeholder `content_text` for modalities whose real text is derived later
 # by an STT/vision hook (see `Worker.process_pending`).
@@ -65,10 +71,16 @@ _PLACEHOLDER_TEXT: dict[str, str] = {
     "audio": "[voice note]",
     "image": "[image]",
 }
-# Stored when a row can never be derived (see `_is_permanent`).
+# Stored when a row can never be derived (see `_is_permanent`). The hooks return
+# the same texts when they fail without raising.
 _FAILED_TEXT: dict[str, str] = {
     "audio": "[voice note: transcription failed]",
     "image": "[image: captioning failed]",
+}
+# `media_meta` keys a derivation pass writes; every other key comes from the transport.
+_DERIVED_META: dict[str, frozenset[str]] = {
+    "audio": frozenset({"language", "confidence", "duration"}),
+    "image": frozenset({"ocr", "dims", "confidence"}),
 }
 _DERIVED_MODALITIES = frozenset(_PLACEHOLDER_TEXT)  # {"audio", "image"}
 _ATTACHMENT_MODALITIES = frozenset({"doc", "video"})
@@ -384,6 +396,21 @@ class Worker:
         else:
             self.store.mark_processed(row["id"])
 
+    def _keep_earlier_text(self, row: dict[str, Any], derived: str) -> bool:
+        """Whether `derived` is only the hook's failure text while the row holds
+        text from an earlier pass (before a `reprocess`): that text is then kept.
+        """
+        modality, meta = row["modality"], row.get("media_meta")
+        failed = _FAILED_TEXT[modality]
+        nothing = (_PLACEHOLDER_TEXT[modality], failed, f"[image] {failed}")
+        if not derived.startswith(failed) or row["content_text"] in [
+            _content_text(text, meta) for text in nothing
+        ]:
+            return False
+        logger.warning("worker.rederive_failed id=%s: earlier text kept", row["id"])
+        self.store.mark_processed(row["id"])
+        return True
+
     def reprocess(self, modality: Modality) -> int:
         """Reset every row of `modality` back to `processed = 0` so the next
         `process_pending()` call recomputes its derived text (e.g. after a
@@ -394,8 +421,10 @@ class Worker:
     def _process_audio_row(self, row: dict[str, Any]) -> bool:
         assert self.stt is not None
         audio_bytes = self._read_media(row)
-        original_meta = row.get("media_meta") or {}
+        original_meta = _transport_meta(row)
         result = self.stt.transcribe(audio_bytes, original_meta)
+        if self._keep_earlier_text(row, result.text):
+            return True
         # `kind: "audio"` is always stamped (the media_meta shape),
         # which also guarantees this dict is never empty, so the derived
         # fields below always get persisted via `finish_processing`.
@@ -420,8 +449,11 @@ class Worker:
         """Caption one pending image row."""
         assert self.vision is not None
         image_bytes = self._read_media(row)
-        original_meta = row.get("media_meta") or {}
+        original_meta = _transport_meta(row)
         result = self.vision.caption(image_bytes, context="")
+        self._captioned_count += 1  # the call was paid for, whatever it gave
+        if self._keep_earlier_text(row, result.text):
+            return True
         # `kind: "image"` is always stamped (mirrors the audio media_meta
         # shape), which also guarantees this dict is never empty, so the
         # derived fields below always get persisted via `finish_processing`.
@@ -435,7 +467,6 @@ class Worker:
             media_meta["confidence"] = result.confidence
         content_text = _content_text(f"[image] {result.text}", original_meta, result.ocr)
         self.store.finish_processing(row["id"], content_text, media_meta or None)
-        self._captioned_count += 1
         return True
 
     @staticmethod
@@ -447,6 +478,14 @@ class Worker:
             return Path(media_path).read_bytes()
         except FileNotFoundError as exc:
             raise MediaMissing(f"media file of message {row['id']!r} is gone") from exc
+
+
+def _transport_meta(row: dict[str, Any]) -> dict[str, Any]:
+    """The row's metadata without what an earlier pass derived, which a new pass
+    replaces as a whole: text no longer read in an image must not linger there.
+    """
+    derived = _DERIVED_META[row["modality"]]
+    return {k: v for k, v in (row.get("media_meta") or {}).items() if k not in derived}
 
 
 def _content_text(main: str, media_meta: dict[str, Any] | None, ocr: str | None = None) -> str:

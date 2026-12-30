@@ -89,6 +89,11 @@ def test_a_15_digit_amex_with_spaces_is_caught() -> None:
     assert contains_money_or_credentials("3782 822463 10005") == "card-shaped digit sequence"
 
 
+@pytest.mark.parametrize("text", ["4970 - 1012 - 3456 - 7890", "4970_1012_3456_7890"])
+def test_a_card_split_by_up_to_three_separators_is_caught(text: str) -> None:
+    assert contains_money_or_credentials(text) == "card-shaped digit sequence"
+
+
 @pytest.mark.parametrize("digits", [10, 11, 12, 20])
 def test_digit_runs_outside_the_card_range_are_not_card_shaped(digits: int) -> None:
     assert contains_money_or_credentials("ref " + "4" * digits) is None
@@ -125,6 +130,8 @@ def test_iban_needs_at_least_eight_digits() -> None:
         "300 balle",
         "1,5 euros",
         "2.50 dollars",
+        "€ 5",
+        "2 thousand euros",
     ],
 )
 def test_currency_amounts_are_caught(text: str) -> None:
@@ -139,7 +146,18 @@ def test_numbers_without_a_currency_are_not_amounts(text: str) -> None:
     assert contains_money_or_credentials(text) is None
 
 
-@pytest.mark.parametrize("text", ["code 1234", "code: 12345678", "code = 9999", "code est 4321"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "code 1234",
+        "code: 12345678",
+        "code = 9999",
+        "code est 4321",
+        "code #1234",
+        "code - 1234",
+        "code is 12.34",
+    ],
+)
 def test_code_followed_by_four_to_eight_digits_is_caught(text: str) -> None:
     assert contains_money_or_credentials(text) == "code followed by a number"
 

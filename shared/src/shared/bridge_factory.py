@@ -51,6 +51,9 @@ def build_bridge(
         from shared.telethon_bridge import TelethonBridge
 
         api_id, api_hash, session = telegram_credentials(env)
+        backfill_days = float(env.get("TELEGRAM_BACKFILL_DAYS") or 7)
+        if backfill_days < 0:
+            raise BridgeConfigError("TELEGRAM_BACKFILL_DAYS must be 0 or more.")
         return TelethonBridge(
             api_id,
             api_hash,
@@ -60,7 +63,7 @@ def build_bridge(
             in ("1", "true", "yes", "on"),
             include_service_chat=(env.get("GMA_INGEST_SERVICE_CHAT") or "").lower()
             in ("1", "true", "yes", "on"),
-            backfill_days=float(env.get("TELEGRAM_BACKFILL_DAYS") or 7),
+            backfill_days=backfill_days,
         )
     scenario = env.get("BRIDGE_SCENARIO")
     if scenario:
