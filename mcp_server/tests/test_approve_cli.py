@@ -224,7 +224,7 @@ def test_queued_text_cannot_forge_entries_or_drive_the_terminal(
     assert main(["--list"]) == 0
     out = capsys.readouterr().out
     lines = out.splitlines()
-    assert len(lines) == 2  # one entry: header + text, however many newlines the text had
+    assert len(lines) == 3  # one entry: header, history, text, however many newlines it had
     assert not any(line.startswith("[99]") for line in lines)
     assert "\x1b" not in out and "\x9b" not in out and "‮" not in out
     assert "\\n[99]" in out and "\\x1b[4A" in out and "\\u202e" in out
@@ -256,7 +256,7 @@ def test_untrusted_chat_id_and_reason_are_escaped(store: Store, capsys) -> None:
     store.enqueue_send("c\x1b[2J\n[7] chat=x", "hi", reason="r\nline2", ts=1)
     assert main(["--list"]) == 0
     out = capsys.readouterr().out
-    assert "\x1b" not in out and len(out.splitlines()) == 2
+    assert "\x1b" not in out and len(out.splitlines()) == 3
 
 
 @pytest.mark.parametrize(
@@ -320,8 +320,84 @@ def test_entry_shows_the_group_flag_and_the_last_incoming_message(
     lines = capsys.readouterr().out.splitlines()
     assert len(lines) == 3
     assert 'chat="-1001" group=yes' in lines[0]
-    assert lines[1].strip() == 'last incoming: "who brings the\\ncake? \\x1b[2J"'
+    assert lines[1].strip() == (
+        'last incoming before it was queued, 1970-01-01 00:00 UTC: '
+        '"who brings the\\ncake? \\x1b[2J"'
+    )
     assert lines[2].strip() == 'text: "me"'
+
+
+def _queue_at(store: Store, ts: int, text: str = "Yes, I confirm") -> int:
+    return store.enqueue_send(CHAT, text, reason="default", ts=ts)
+
+
+def test_entry_tells_what_was_there_when_it_was_queued_from_what_came_after(
+    store: Store, bridge: FakeBridge, capsys
+) -> None:
+    store.upsert_message(_message("a", 600, "in", "Can you confirm Friday?", CHAT))
+    _queue_at(store, ts=660)
+    store.upsert_message(_message("b", 720, "in", "Still on for lunch?", CHAT))
+    store.upsert_message(_message("c", 780, "out", "on my way", CHAT))
+
+    assert main(["--list"]) == 0
+    lines = [line.strip() for line in capsys.readouterr().out.splitlines()]
+    assert "queued=1970-01-01 00:11 UTC (" in lines[0] and "days ago)" in lines[0]
+    assert lines[1:4] == [
+        'last incoming before it was queued, 1970-01-01 00:10 UTC: "Can you confirm Friday?"',
+        "since it was queued: 1 incoming, 1 from you",
+        'latest incoming, 1970-01-01 00:12 UTC: "Still on for lunch?"',
+    ]
+
+
+def test_entry_keeps_the_incoming_message_however_many_outgoing_follow(
+    store: Store, bridge: FakeBridge, capsys
+) -> None:
+    store.upsert_message(_message("a", 1, "in", "the question", CHAT))
+    for i in range(60):
+        store.upsert_message(_message(f"o{i}", 2 + i, "out", "note", CHAT))
+    _queue_at(store, ts=100)
+    assert main(["--list"]) == 0
+    assert '"the question"' in capsys.readouterr().out
+
+
+def test_a_message_arriving_during_the_question_is_shown_and_asked_again(
+    store: Store, bridge: FakeBridge, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True, raising=False)
+    queue_id = _queue_at(store, ts=660)
+    asked: list[int] = []
+
+    def answer(prompt: str = "") -> str:
+        asked.append(1)
+        if len(asked) == 1:
+            store.upsert_message(_message("late", 720, "in", "wait, cancel that", CHAT))
+            return "y"
+        assert bridge.outbox == []
+        return "n"
+
+    monkeypatch.setattr("builtins.input", answer)
+    assert main([str(queue_id)]) == 1
+    out = capsys.readouterr().out
+    assert len(asked) == 2 and "changed while you were reading" in out
+    assert "wait, cancel that" in out and bridge.outbox == []
+
+
+def test_a_second_yes_releases_once_the_chat_is_as_shown(
+    store: Store, bridge: FakeBridge, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True, raising=False)
+    queue_id = _queue_at(store, ts=660)
+    asked: list[int] = []
+
+    def answer(prompt: str = "") -> str:
+        if not asked:
+            store.upsert_message(_message("late", 720, "in", "and bring bread", CHAT))
+        asked.append(1)
+        return "y"
+
+    monkeypatch.setattr("builtins.input", answer)
+    assert main([str(queue_id)]) == 0
+    assert len(asked) == 2 and len(bridge.outbox) == 1
 
 
 def test_entry_for_a_chat_the_store_does_not_know_says_so(

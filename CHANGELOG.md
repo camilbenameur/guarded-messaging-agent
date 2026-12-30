@@ -50,6 +50,7 @@ Drafts:
 - The CI demo step could pass when the demo failed; the `mcp` image lacked `evals/`, which its tests import.
 - The live evals said nothing about runs skipped by `--max-usd`; they now report them and exit non-zero.
 - The approval console printed some characters that display as nothing (variation selectors, blank Braille, filler letters) as they were, so a short text could carry hidden content. They are now escaped.
+- The approval console showed the latest incoming message with no date, so a queued reply could be approved as an answer to a message that arrived after it. It now dates what was there when the send was queued, shows apart what came since, gives the age of the send, and asks again if the chat changes while the question is open.
 
 ### Added
 

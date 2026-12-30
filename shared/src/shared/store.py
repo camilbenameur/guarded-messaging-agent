@@ -391,6 +391,29 @@ class Store:
             rows = cur.execute(sql, params).fetchall()
         return [self._message_row(r) for r in rows]
 
+    def last_message(
+        self, chat_id: str, direction: Direction, until_ts: int | None = None
+    ) -> dict[str, Any] | None:
+        """The newest message of a chat in one direction, at or before `until_ts`."""
+        sql = "SELECT * FROM messages WHERE chat_id = ? AND direction = ?"
+        params: list[Any] = [chat_id, direction]
+        if until_ts is not None:
+            sql += " AND ts <= ?"
+            params.append(until_ts)
+        sql += " ORDER BY ts DESC, rowid DESC LIMIT 1"
+        with self._cursor() as cur:
+            row = cur.execute(sql, params).fetchone()
+        return self._message_row(row) if row is not None else None
+
+    def count_messages(self, chat_id: str, direction: Direction, after_ts: int = -1) -> int:
+        """How many messages of one direction are stored for a chat, newer than `after_ts`."""
+        with self._cursor() as cur:
+            row = cur.execute(
+                "SELECT COUNT(*) FROM messages WHERE chat_id = ? AND direction = ? AND ts > ?",
+                (chat_id, direction, after_ts),
+            ).fetchone()
+        return int(row[0])
+
     def get_context(self, message_id: str, radius: int = 3) -> list[dict[str, Any]]:
         """`radius` messages (at most `MAX_CONTEXT_RADIUS`) before and after
         `message_id` in the same chat, chronologically ordered, including the

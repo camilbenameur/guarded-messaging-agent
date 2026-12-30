@@ -12,7 +12,8 @@ untrusted: control characters, escape sequences, newlines and characters that
 display as nothing are printed escaped (`\n`, `\x1b`, `\U000e0100`), so a queued
 text cannot forge a second queue entry, rewrite the terminal or carry hidden
 content. Releasing a send prints the full escaped text and the
-chat first and asks for confirmation; without a terminal it needs `--yes`.
+chat first and asks for confirmation, again if the chat changed in the meantime;
+without a terminal it needs `--yes`.
 
 `.env` in the current directory is read, without overriding the environment.
 The store comes from `STORE_DB_PATH` (default `/store/messages.db`). The
@@ -31,7 +32,9 @@ import os
 import re
 import sqlite3
 import sys
+import time
 import unicodedata
+from datetime import UTC, datetime
 
 from shared.bridge_factory import BridgeConfigError, build_bridge
 from shared.env_file import load_dotenv
@@ -110,18 +113,53 @@ def _recipient(chat: dict | None) -> str:
     return f"{name} group={group}"
 
 
+def _date(ts: int) -> str:
+    return datetime.fromtimestamp(ts, UTC).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def _age(ts: int) -> str:
+    minutes = max(0, int(time.time()) - ts) // 60
+    if minutes < 60:
+        return f"{minutes} min ago"
+    hours = minutes // 60
+    return f"{hours} h ago" if hours < 48 else f"{hours // 24} days ago"
+
+
+def _quoted(label: str, message: dict) -> str:
+    text = sanitize(message["content_text"], 120)
+    return f'      {label}, {_date(message["ts"])}: "{text}"'
+
+
+def _history(store: Store, chat_id: str, queued_ts: int) -> list[str]:
+    """What the chat held when the send was queued, and what came after: the text
+    may answer an older message than the latest one.
+    """
+    before = store.last_message(chat_id, "in", until_ts=queued_ts)
+    if before is None:
+        lines = ["      no incoming message stored from before it was queued"]
+    else:
+        lines = [_quoted("last incoming before it was queued", before)]
+    incoming = store.count_messages(chat_id, "in", after_ts=queued_ts)
+    outgoing = store.count_messages(chat_id, "out", after_ts=queued_ts)
+    if incoming or outgoing:
+        lines.append(f"      since it was queued: {incoming} incoming, {outgoing} from you")
+    if incoming:
+        latest = store.last_message(chat_id, "in")
+        assert latest is not None  # counted just above, and nothing deletes messages
+        lines.append(_quoted("latest incoming", latest))
+    return lines
+
+
 def _describe(store: Store, row: dict, text_limit: int | None) -> list[str]:
     recipient = _recipient(store.get_chat(row["chat_id"]))
+    queued_ts = int(row["created_ts"])
     lines = [
         f'[{int(row["id"])}] chat="{sanitize(row["chat_id"], 80)}"{recipient} '
-        f'queued_ts={int(row["created_ts"])} reason="{sanitize(row["reason"], 300)}"'
+        f'queued={_date(queued_ts)} ({_age(queued_ts)}) reason="{sanitize(row["reason"], 300)}"'
     ]
-    # The real transport gives an id and no title: what was last received there
+    # The real transport gives an id and no title: what was received there
     # is what tells the approver who this is.
-    recent = store.list_messages(row["chat_id"], limit=50)  # newest first
-    incoming = next((m for m in recent if m["direction"] == "in"), None)
-    if incoming is not None:
-        lines.append(f'      last incoming: "{sanitize(incoming["content_text"], 120)}"')
+    lines += _history(store, row["chat_id"], queued_ts)
     lines.append(f'      text: "{sanitize(row["text"], text_limit)}"')
     return lines
 
@@ -187,16 +225,24 @@ def main(argv: list[str] | None = None) -> int:
     if not args.reject and not args.yes:
         row = store.get_queued_send(args.queue_id)
         if row is not None and row["status"] == "pending":
-            print("\n".join(_describe(store, row, text_limit=None)))  # all of it
+            shown = _describe(store, row, text_limit=None)  # all of it
+            print("\n".join(shown))
             if not sys.stdin.isatty():
                 print(
                     "error: not a terminal; pass --yes to release without confirmation",
                     file=sys.stderr,
                 )
                 return 1
-            if input("Send this message now? [y/N] ").strip().lower() not in ("y", "yes"):
-                print("aborted: nothing was sent")
-                return 1
+            while True:
+                if input("Send this message now? [y/N] ").strip().lower() not in ("y", "yes"):
+                    print("aborted: nothing was sent")
+                    return 1
+                latest = _describe(store, row, text_limit=None)
+                if latest[1:] == shown[1:]:  # the first line holds the age, which moves
+                    break
+                shown = latest
+                print("the chat changed while you were reading; nothing is sent yet:")
+                print("\n".join(shown))
 
     result = gate.reject(args.queue_id) if args.reject else gate.approve(args.queue_id)
     suffix = f" (message_id={result.message_id})" if result.message_id else ""
