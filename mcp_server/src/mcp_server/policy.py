@@ -195,6 +195,10 @@ _CREDENTIAL_KEYWORDS: tuple[str, ...] = (
 _CREDENTIAL_WORDS_RE = re.compile(r"\b(?:mdp|pwd|otp|mfa)\b")  # mdp: French "mot de passe"
 
 
+def _is_dash(ch: str) -> bool:
+    return ch == "\u2212" or unicodedata.category(ch) == "Pd"  # U+2212: minus sign
+
+
 def normalize(text: str) -> str:
     """Canonical form the content rules match against.
 
@@ -202,12 +206,14 @@ def normalize(text: str) -> str:
     hyphen, bidi controls) so they cannot split a keyword or a digit run; then
     NFKD folds full-width and compatibility forms to ASCII and exposes
     combining marks, which are dropped (accents fold away); NFKC recomposes;
-    the result is case-folded.
+    the result is case-folded. Every dash (category Pd) and the minus sign
+    become "-", the only one the rules are written with.
     """
     text = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
     decomposed = unicodedata.normalize("NFKD", text)
     stripped = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
-    return unicodedata.normalize("NFKC", stripped).casefold()
+    folded = unicodedata.normalize("NFKC", stripped).casefold()
+    return "".join("-" if _is_dash(ch) else ch for ch in folded)
 
 
 _NORMALIZED_KEYWORDS: tuple[str, ...] = tuple(normalize(k) for k in _CREDENTIAL_KEYWORDS)

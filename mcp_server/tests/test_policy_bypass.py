@@ -105,6 +105,14 @@ CAUGHT: list[tuple[str, str]] = [
     ("pins_plural", "both PINs are 4821"),
     ("code_with_letters", "your code is A4B9C2"),
     ("code_on_the_next_line", "Here is the door code\n\n4829"),
+    # Typographic dashes (U+2010 to U+2015) and the minus sign, one rule each.
+    ("card_non_breaking_hyphens", "4970\u20111012\u20113456\u20117890"),
+    ("iban_en_dashes", "FR76\u20133000\u20136000\u20130112\u20133456\u20137890\u2013189"),
+    ("code_grouped_hyphen", "code 604\u2010417"),
+    ("api_key_figure_dash", "here is the api\u2012key"),
+    ("one_time_code_em_dash", "your one\u2014time code"),
+    ("card_horizontal_bars", "4970\u20151012\u20153456\u20157890"),
+    ("card_minus_signs", "4970\u22121012\u22123456\u22127890"),
 ]
 
 STILL_MISSED: list[tuple[str, str, str]] = [
@@ -184,6 +192,7 @@ BENIGN: list[tuple[str, str]] = [
     ("mdp_inside_word", "the ramdpool is full"),
     ("short_identifier", "Ticket ab12 is fixed."),
     ("two_letters_two_digits_words", "de12 rendez vous demain matin chez eux"),
+    ("dashes_in_prose", "Ça marche \u2014 à demain \u2013 vers 18h."),
     ("code_near_a_single_digit_word", "The code handles utf8 and mp4 now."),
     ("code_far_from_a_year", "I reviewed the code and we can talk about all of it again in 2027."),
 ]
