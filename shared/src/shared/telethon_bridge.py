@@ -53,7 +53,9 @@ Design points
 Event mapping: text (with or without a link preview) -> `text`; voice note ->
 `audio`; photo -> `image`; video, video note, GIF -> `video`; any other file ->
 `doc`. A caption goes in
-`media_meta["caption"]`. Service messages and unsupported content (polls,
+`media_meta["caption"]`. A forwarded message keeps its sender (whoever forwarded it)
+and names its author in `media_meta["forwarded_from"]`. Service messages and
+unsupported content (polls,
 locations...) are skipped. Own messages have `sender_id == "me"` and direction
 `out`. Broadcast channels are skipped unless `include_channels=True`; `is_group` is
 true for them, as for groups: what is sent there reaches many people.
@@ -186,6 +188,23 @@ def _msg_ts(msg: Any) -> int:
     return int(msg.date.timestamp())
 
 
+def _forward_origin(msg: Any) -> dict[str, str] | None:
+    """Who wrote a forwarded message, None if it was not forwarded: `{"id": ...}`,
+    a chat id as the store writes it, else `{"name": ...}`, the name Telegram shows
+    (chosen by that person), else `{}`.
+    """
+    header = getattr(msg, "fwd_from", None)
+    if header is None:
+        return None
+    peer = getattr(header, "from_id", None)
+    if peer is not None:
+        from telethon import utils
+
+        return {"id": str(utils.get_peer_id(peer))}
+    name = " ".join((getattr(header, "from_name", None) or "").split())[:100]
+    return {"name": name} if name else {}
+
+
 def message_to_event(
     msg: Any, chat_id: str, max_caption: int = 4000, is_group: bool | None = None
 ) -> BridgeEvent | None:
@@ -198,6 +217,8 @@ def message_to_event(
     text = getattr(msg, "message", None) or None
     f = _file_obj(msg)
     ref = f"{chat_id}.{msg.id}"
+    origin = _forward_origin(msg)
+    forwarded = {} if origin is None else {"forwarded_from": origin}
 
     def text_event() -> BridgeEvent:
         return BridgeEvent(
@@ -209,7 +230,7 @@ def message_to_event(
             modality="text",
             text=text,
             media_ref=None,
-            media_meta={},
+            media_meta=forwarded,
             is_group=is_group,
         )
 
@@ -219,7 +240,7 @@ def message_to_event(
         return text_event()
 
     def meta(**extra: Any) -> dict:
-        d: dict[str, Any] = {}
+        d: dict[str, Any] = dict(forwarded)
         if f is not None:
             if getattr(f, "mime_type", None):
                 d["mime"] = f.mime_type

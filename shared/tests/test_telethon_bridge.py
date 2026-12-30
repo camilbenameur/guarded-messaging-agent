@@ -181,6 +181,58 @@ def test_a_text_with_a_link_preview_stays_a_text():
     assert (ev.modality, ev.text, ev.media_ref) == ("text", msg.message, None)
 
 
+@pytest.mark.parametrize(
+    ("header", "origin"),
+    [
+        ({"from_id": ("PeerUser", 555)}, {"id": "555"}),
+        ({"from_id": ("PeerChat", 556)}, {"id": "-556"}),
+        ({"from_id": ("PeerChannel", 557)}, {"id": "-1000000000557"}),
+        ({"from_name": "Bob\nthe  builder"}, {"name": "Bob the builder"}),
+        ({}, {}),
+    ],
+    ids=["user", "group", "channel", "hidden_user", "no_origin"],
+)
+def test_a_forwarded_message_keeps_its_author(header, origin):
+    types = pytest.importorskip("telethon.tl.types")
+    if "from_id" in header:
+        kind, number = header["from_id"]
+        header = {"from_id": getattr(types, kind)(number)}
+    msg = types.Message(
+        id=4,
+        peer_id=types.PeerUser(42),
+        date=datetime.fromtimestamp(T0, UTC),
+        message="Send it to my new account",
+        out=True,
+        fwd_from=types.MessageFwdHeader(date=datetime.fromtimestamp(T0 - 60, UTC), **header),
+    )
+    ev = message_to_event(msg, "42")
+    assert ev is not None
+    assert (ev.sender_id, ev.text) == ("me", msg.message)
+    assert ev.media_meta == {"forwarded_from": origin}
+
+
+def test_a_forwarded_photo_keeps_its_author_next_to_the_caption():
+    types = pytest.importorskip("telethon.tl.types")
+    photo = types.Photo(
+        id=1, access_hash=0, file_reference=b"", date=None, dc_id=1,
+        sizes=[types.PhotoSize(type="x", w=10, h=10, size=1)],
+    )
+    msg = types.Message(
+        id=5,
+        peer_id=types.PeerUser(42),
+        date=datetime.fromtimestamp(T0, UTC),
+        message="look",
+        media=types.MessageMediaPhoto(photo=photo),
+        fwd_from=types.MessageFwdHeader(
+            date=datetime.fromtimestamp(T0, UTC), from_id=types.PeerUser(555)
+        ),
+    )
+    ev = message_to_event(msg, "42")
+    assert ev is not None and ev.modality == "image"
+    assert ev.media_meta["forwarded_from"] == {"id": "555"}
+    assert ev.media_meta["caption"] == "look"
+
+
 def test_include_channels_flag():
     client = FakeTelegramClient(scenario_chats())
     events = make_bridge(client, include_channels=True)[0].poll(None)

@@ -66,6 +66,56 @@ class _FakeVision:
         return Caption(text="a description", ocr="OCR TEXT", confidence=0.8)
 
 
+# -- forwarded messages ---------------------------------------------------------
+
+
+def test_a_forwarded_message_is_not_stored_as_the_owners_own_words(
+    store: Store, media_dir: Path
+) -> None:
+    types = pytest.importorskip("telethon.tl.types")
+
+    def header(**origin: object) -> object:
+        return types.MessageFwdHeader(date=None, **origin)
+
+    chat = FakeChat(
+        42,
+        [
+            FakeMessage(
+                1, 1_000, "pay me here", out=True, fwd_from=header(from_id=types.PeerUser(555))
+            ),
+            FakeMessage(2, 1_001, "hi", sender_id=42, fwd_from=header(from_name="me")),
+            FakeMessage(
+                3,
+                1_002,
+                voice=object(),
+                out=True,
+                file=file_info(mime_type="audio/ogg"),
+                fwd_from=header(),
+                payload=b"ogg",
+            ),
+            FakeMessage(4, 1_003, "typed by me", out=True),
+        ],
+    )
+    telegram = TelethonBridge(
+        1, "h", "x", client_factory=lambda: FakeTelegramClient([chat]), clock=lambda: 2_000.0
+    )
+    worker = _worker(telegram, store, media_dir, stt=_FakeStt())
+    worker.run_once()
+
+    def stored() -> list[str]:
+        rows = sorted(store.list_messages("42"), key=lambda row: row["ts"])
+        return [row["content_text"] for row in rows]
+
+    assert stored() == [
+        "forwarded from id 555\npay me here",
+        'forwarded from a sender shown as "me"\nhi',
+        "forwarded from an unknown sender\n[voice note]",
+        "typed by me",
+    ]
+    worker.process_pending()
+    assert stored()[2] == "forwarded from an unknown sender\ntranscript of 3 bytes"
+
+
 # -- routing ------------------------------------------------------------------
 
 

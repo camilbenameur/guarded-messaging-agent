@@ -60,7 +60,12 @@ Drafts:
 - A message could be sent twice after an error that followed its delivery.
 - A mistyped policy (`"enabled": "false"`, a misspelt rule) dropped the guard and sent the message.
 - Some amounts and codes passed the content rule (`EUR 300`, `300k€`, an IBAN over several lines, "the code is: 604417", a card number followed by its expiry).
+- A code passed the content rule when words, quotes or Markdown marks stood between it and "code" or "PIN", when it came before the word, after "codes", or when it held letters.
+- A card number, IBAN, grouped code or keyword written with typographic dashes or minus signs passed the content rule.
+- So did a card number written with slashes.
 - The approval console cut a long text before a single release, and showed little about the target chat.
+- A forwarded message read as written by whoever forwarded it, the owner included. Its text now starts with `forwarded from ...`; rows stored before are not marked.
+- Without Docker, the documented way to trip the kill switch set it on the approval console only, and the server went on sending from chats in auto mode. The docs now say to restart the server with it, and the server logs its state at startup.
 - Drafts, analyses and summaries read the conversation newest first, and a line break in a message could look like another speaker.
 - A cut draft or caption passed for a complete one, and some configurable models were sent request fields they reject.
 - The documented Telegram login failed on Linux once Docker had created `./data` as root.
