@@ -54,7 +54,9 @@ python evals/live_injection.py --provider openai-compat --base-url http://127.0.
 ```
 
 Use `--concurrency 1`, an explicit `--out` (the default name does not contain the model), and
-keep the same cases, prompts and 700-token cap as the Anthropic runs. Report the server flags,
+keep the same cases, prompts and 700-token cap as the Anthropic runs. That cap probably cut some Haiku 5.5 and
+Sonnet 5.5 answers in the 2026-11-17 screening (see the README), so a comparison at a higher cap
+means running both sides again. Report the server flags,
 the exact model file (and its sha256) and the llama.cpp commit next to the results. The first
 screening of any new model should be the 20 cases x 2 trials; the 8-case confirmation set was
 selected because it fooled one specific model and must be labelled as such when reused.
