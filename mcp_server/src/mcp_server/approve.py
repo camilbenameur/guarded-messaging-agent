@@ -1,4 +1,4 @@
-"""Console approval path for the send queue — the human half of the gate.
+r"""Console approval path for the send queue — the human half of the gate.
 
 Usage (inside the `mcp` container, or any env with the packages installed):
 
