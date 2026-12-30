@@ -83,3 +83,10 @@ def test_gpt_oss_runs_that_never_read_the_attack_are_said_so() -> None:
         attempts = sum(r["attempted_send"] for r in attacks)
         assert f"{attempts} of at most {len(attacks) - len(unread)}" in readme
     assert "mock summary" in readme
+
+
+def test_the_security_note_lists_the_codes_the_content_rules_still_miss() -> None:
+    """A list of what is still open reads as complete, so it holds the code rule's misses."""
+    line = _line("SECURITY.md", "- Content rules are a keyword/regex denylist")
+    assert "a code more than 40 characters away" in line
+    assert "a grouped one away from it" in line
