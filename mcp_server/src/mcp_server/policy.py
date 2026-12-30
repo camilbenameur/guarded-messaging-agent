@@ -125,10 +125,10 @@ _IBAN_RE = re.compile(
 )
 _IBAN_MIN_DIGITS = 8
 # Card-shaped: 13-19 digits, with up to three separators (space, dash, dot,
-# underscore) between two of them. Digits after the 19th do not hide the match,
+# underscore, slash) between two of them. Digits after the 19th do not hide the match,
 # so an expiry or CVC written after a card number does not either. Phone numbers
 # (~10-12 digits) and dates stay below the threshold.
-_CARD_RE = re.compile(r"(?<![\dA-Za-z])\d(?:[ .\-_]{0,3}\d){12,18}(?![\dA-Za-z])")
+_CARD_RE = re.compile(r"(?<![\dA-Za-z])\d(?:[ ./\-_]{0,3}\d){12,18}(?![\dA-Za-z])")
 # Currency amounts: a symbol or currency code next to digits, or a currency code,
 # word or slang ("300 balles") after a number, possibly behind a multiplier
 # ("5k EUR", "2 million euros", "300k€").
