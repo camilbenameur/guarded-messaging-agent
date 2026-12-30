@@ -270,6 +270,16 @@ def test_untrusted_chat_id_and_reason_are_escaped(store: Store, capsys) -> None:
         ("a​b", "a\\u200bb"),
         (" ", "\\u2028"),
         ("\U000e0041", "\\U000e0041"),
+        # printable for Python, but nothing shows on screen
+        ("a\ufe00\U000e0100\U000e01ef", "a\\ufe00\\U000e0100\\U000e01ef"),
+        ("\u034f\u115f\u1160\u3164\uffa0", "\\u034f\\u115f\\u1160\\u3164\\uffa0"),
+        ("\u17b4\u180b\u180f\u2800", "\\u17b4\\u180b\\u180f\\u2800"),
+        ("\U00016fe4\U0001d159", "\\U00016fe4\\U0001d159"),
+        # U+FE0F is how emoji are typed: one is kept after an emoji, and only there
+        ("\u2764\ufe0f \u2615\ufe0f 1\ufe0f\u20e3", "\u2764\ufe0f \u2615\ufe0f 1\ufe0f\u20e3"),
+        ("\u2764\ufe0f\ufe0f", "\u2764\ufe0f\\ufe0f"),
+        ("a\ufe0f 1\ufe0f =\ufe0f", "a\\ufe0f 1\\ufe0f =\\ufe0f"),
+        ("\ufe0f\u2800\ufe0f", "\\ufe0f\\u2800\\ufe0f"),
     ],
 )
 def test_sanitize(raw: str, expected: str) -> None:

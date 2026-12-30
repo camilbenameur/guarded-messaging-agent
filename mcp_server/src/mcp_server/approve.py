@@ -8,9 +8,10 @@ Usage (inside the `mcp` container, or any env with the packages installed):
     python -m mcp_server.approve --reject <id>   # discard one send (nothing is sent)
 
 Everything shown comes from a model or from other people's messages, so it is
-untrusted: control characters, escape sequences and newlines are printed
-escaped (`\n`, `\x1b`), so a queued text cannot forge a second queue entry or
-rewrite the terminal. Releasing a send prints the full escaped text and the
+untrusted: control characters, escape sequences, newlines and characters that
+display as nothing are printed escaped (`\n`, `\x1b`, `\U000e0100`), so a queued
+text cannot forge a second queue entry, rewrite the terminal or carry hidden
+content. Releasing a send prints the full escaped text and the
 chat first and asks for confirmation; without a terminal it needs `--yes`.
 
 `.env` in the current directory is read, without overriding the environment.
@@ -27,8 +28,10 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sqlite3
 import sys
+import unicodedata
 
 from shared.bridge_factory import BridgeConfigError, build_bridge
 from shared.env_file import load_dotenv
@@ -36,19 +39,45 @@ from shared.store import DEFAULT_DB_PATH, Store
 
 from mcp_server.gate import SendGate
 
+# Printable for `str.isprintable`, yet nothing shows: variation selectors, the
+# Hangul, Khmer and Mongolian fillers and selectors, blank Braille and the like.
+# (The other default-ignorable code points are not printable, so already escaped.)
+_INVISIBLE_RE = re.compile(
+    "[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180d\u180f\u2800\u3164\ufe00-\ufe0f"
+    "\uffa0\U00016fe4\U0001d159\U000e0100-\U000e01ef]"
+)
+
+
+def _is_hidden(text: str, i: int) -> bool:
+    """Whether the printable `text[i]` would leave no mark on the screen. U+FE0F
+    right after an emoji is left alone: it is how most emoji are typed.
+    """
+    if not _INVISIBLE_RE.match(text[i]):
+        return False
+    if text[i] != "\ufe0f" or i == 0:
+        return True
+    base = text[i - 1]
+    if base in "0123456789#*":  # a keycap: digit, U+FE0F, U+20E3
+        return text[i + 1 : i + 2] != "\u20e3"
+    if base in "\u203c\u2049\u3030\u303d":
+        return False
+    emoji_like = base >= "\x80" and unicodedata.category(base) in ("So", "Sm")
+    return not emoji_like or bool(_INVISIBLE_RE.match(base))
+
 
 def sanitize(value: object, limit: int | None = None) -> str:
     """Printable, single-line, unambiguous form of untrusted text: backslash,
-    newline, tab, carriage return and every non-printable character (C0/C1
+    newline, tab, carriage return, every non-printable character (C0/C1
     controls such as ESC and CSI, bidi and zero-width format characters,
-    line separators) are escaped. `limit` truncates, and says how much was cut.
+    line separators) and every printable one that shows nothing are escaped.
+    `limit` truncates, and says how much was cut.
     """
     text = str(value)
     cut = 0
     if limit is not None and len(text) > limit:
         text, cut = text[:limit], len(text) - limit
     out: list[str] = []
-    for ch in text:
+    for i, ch in enumerate(text):
         if ch == "\\":
             out.append("\\\\")
         elif ch == "\n":
@@ -57,7 +86,7 @@ def sanitize(value: object, limit: int | None = None) -> str:
             out.append("\\r")
         elif ch == "\t":
             out.append("\\t")
-        elif ch == " " or ch.isprintable():
+        elif ch == " " or (ch.isprintable() and not _is_hidden(text, i)):
             out.append(ch)
         else:
             code = ord(ch)

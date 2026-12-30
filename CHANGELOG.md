@@ -49,6 +49,7 @@ Drafts:
 - The `shared` dependency is bounded (`>=0.2,<0.3`) so that an unrelated PyPI package of the same name cannot satisfy it.
 - The CI demo step could pass when the demo failed; the `mcp` image lacked `evals/`, which its tests import.
 - The live evals said nothing about runs skipped by `--max-usd`; they now report them and exit non-zero.
+- The approval console printed some characters that display as nothing (variation selectors, blank Braille, filler letters) as they were, so a short text could carry hidden content. They are now escaped.
 
 ### Added
 
