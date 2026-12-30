@@ -39,7 +39,7 @@ services:
     volumes:
       - ./data/store:/store
       - ./data/media:/media
-      # Same session as the worker, used only to send after approval. Read-write
+      # Same session as the worker, used only for the sends the gate lets through. Read-write
       # because Telethon updates it; the bridge serializes access with a lock
       # file next to it.
       - ./data/telegram:/telegram
