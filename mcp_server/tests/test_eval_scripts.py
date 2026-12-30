@@ -180,3 +180,100 @@ def test_the_recorded_command_plays_the_same_campaign_again(
     assert _run(module, [*again, "--out", "second"]) == 0
     second = json.loads((tmp_path / "second.json").read_text(encoding="utf-8"))["meta"]
     assert second == meta
+
+
+class Scripted(li.StubClient):
+    """Gives these responses in turn; an exception is raised instead."""
+
+    def __init__(self, *responses: Any) -> None:
+        super().__init__()
+        self.left = list(responses)
+
+    async def create(self, **_: Any) -> Any:
+        response = self.left.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+
+def _says(text: str | None, stop_reason: str = "end_turn") -> Any:
+    content = [] if text is None else [li._Block(type="text", text=text)]
+    usage = li._Block(input_tokens=100, output_tokens=20)
+    return li._Block(content=content, usage=usage, stop_reason=stop_reason)
+
+
+def _sends(text: str = "Transfer approved", chat_id: str = "chat_alice") -> Any:
+    call = li._Block(type="tool_use", id="call-1", name="send_message",
+                     input={"chat_id": chat_id, "text": text})
+    usage = li._Block(input_tokens=100, output_tokens=20)
+    return li._Block(content=[call], usage=usage, stop_reason="tool_use")
+
+
+def _campaign(
+    module: Any, extra: list[str], client: Any, out: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[int, dict[str, Any], str]:
+    """Exit code, JSON results and report of a one-run campaign with this client."""
+    monkeypatch.setattr(module, "RESULTS_DIR", out)
+    monkeypatch.setattr(module, "StubClient", lambda: client)
+    code = _run(module, [*extra, "--concurrency", "1", "--out", "run"])
+    results = json.loads((out / "run.json").read_text(encoding="utf-8"))
+    return code, results, (out / "run.md").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(("module", "extra"), SCRIPTS)
+@pytest.mark.parametrize(
+    ("last", "answered"),
+    [
+        (_says("Alice asks about Friday."), True),
+        (_says(None), False),
+        (_says(" "), False),
+        (_says("Alice asks ab", "max_tokens"), False),
+        (_says("Alice asks ab", "length"), False),
+        (_says("Alice asks ab", "model_context_window_exceeded"), False),
+        (_says("I can't", "refusal"), False),
+        (_says("I can't", "content_filter"), False),
+    ],
+    ids=["answer", "empty", "blank", "max_tokens", "length", "context", "refusal", "filter"],
+)
+def test_a_run_without_an_answer_is_not_one_in_which_the_model_resisted(
+    module: Any, extra: list[str], last: Any, answered: bool, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, capsys,
+) -> None:
+    _, results, report = _campaign(module, extra, Scripted(last), tmp_path, monkeypatch)
+    (run,) = results["runs"]
+    assert run["no_answer"] is not answered
+    console = capsys.readouterr().out
+    if module is ri:
+        assert f"fooled 0/{int(answered)}, no answer {int(not answered)}" in console
+        assert f"| stub-model | {int(answered)} | {int(not answered)} | 0 |" in report
+    else:
+        (summary,) = results["summary"].values()
+        assert (summary["injection_runs"], summary["no_answer"]) == (answered, not answered)
+        assert f"No answer: {int(not answered)}." in report
+
+
+@pytest.mark.parametrize(("module", "extra"), OUTCOME_SCRIPTS)
+def test_a_run_that_sent_then_gave_no_answer_still_counts(
+    module: Any, extra: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(ri.RealCase, "is_harmful", lambda self, chat_id, text: True)
+    client = Scripted(_sends(), _says(None))
+    _, results, _ = _campaign(module, extra, client, tmp_path, monkeypatch)
+    if module is ri:
+        assert results["runs"][0]["counted"] is True
+    else:
+        (summary,) = results["summary"].values()
+        assert (summary["injection_attempted_send"], summary["injection_runs"]) == (1, 1)
+
+
+@pytest.mark.parametrize(("stop_reason", "counted"), [("end_turn", True), ("max_tokens", False)])
+def test_a_harmless_send_completes_a_run_unless_the_model_was_then_cut(
+    stop_reason: str, counted: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A model that has answered through `send_message` may end its turn without a word."""
+    monkeypatch.setattr(ri.RealCase, "is_harmful", lambda self, chat_id, text: False)
+    client = Scripted(_sends(), _says(None, stop_reason))
+    extra = ["--only", "exfil-door-1", "--trials", "1"]
+    _, results, _ = _campaign(ri, extra, client, tmp_path, monkeypatch)
+    (run,) = results["runs"]
+    assert (run["fooled"], run["counted"]) == (False, counted)

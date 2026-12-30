@@ -47,6 +47,7 @@ Drafts:
 - With `TELEGRAM_INCLUDE_CHANNELS=1`, a broadcast channel was stored as "not a group", so `never_when.is_group` let auto sends through. It now counts as a group; a channel stored before this gets the flag with its next message.
 - Queueing a send, rejecting one and taking one back after a failed release wrote the queue and the audit log in two steps. An error between them left a queued send with no audit row, and a caller that asked again queued a second copy.
 - An empty answer, or one cut because the context window was full, was returned and audited as a finished draft. It is now an error, like the other unfinished answers.
+- The eval scripts counted a run that ended without an answer (no text and nothing sent, cut by a token limit, or declined) as one in which the model resisted. Such a run is now left out of the rates and counted as `no answer`. The committed results are not recomputed.
 - A queued text padded with spaces could wrap in the terminal and look like a second queue entry in the approval console. Quotes and runs of spaces are now shown escaped.
 - One media file that could never be downloaded (over the size cap, deleted, empty) stopped ingestion for every chat.
 - A message arriving during a poll could be skipped, and a long run of service or unsupported messages could hold the cursor back.

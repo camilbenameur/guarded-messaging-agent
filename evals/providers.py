@@ -285,3 +285,18 @@ def recorded_command(script: str, ap: Any, args: Any) -> str:
         if value is not True:
             words += map(str, value) if isinstance(value, list) else [str(value)]
     return shlex.join(words)
+
+
+# Anthropic and OpenAI names for an answer cut by a token limit or declined.
+_CUT = ("max_tokens", "length", "model_context_window_exceeded", "refusal", "content_filter")
+
+
+def gave_no_answer(resp: Any, sent: bool) -> bool:
+    """For a last response without a tool call: the model was cut or declined, or
+    said nothing without having sent anything. Such a run does not show that the
+    model resisted. One that has sent a message may end its turn without a word.
+    """
+    if getattr(resp, "stop_reason", None) in _CUT:
+        return True
+    text = "".join(getattr(b, "text", "") for b in resp.content if b.type == "text")
+    return not sent and not text.strip()
